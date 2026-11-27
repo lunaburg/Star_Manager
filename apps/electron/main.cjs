@@ -16,6 +16,16 @@ const { isInstalled, resolveRuntimeDirectory, prepareRuntimeDirectory, validateL
 const { fetchBackendRequest, createItemRequestRegistry } = require("./backend-request.cjs");
 const { createWallpaperFileResponse } = require("./wallpaper-protocol.cjs");
 const { normalizeFontSettings, importFontFile, readFontFile, listSystemFonts } = require("./interface-font.cjs");
+const localization = import("./localization.mjs");
+
+// Localize only dialog copy; filenames, extensions and returned paths are data.
+async function showLocalizedDialog(method, ...args) {
+  const { translateDialogOptions } = await localization;
+  const language = loadSettingsFile().settings.language;
+  const optionsIndex = args.length - 1;
+  args[optionsIndex] = translateDialogOptions(args[optionsIndex], language);
+  return dialog[method](...args);
+}
 const { downloadRemoteCharacterCard, remoteCharacterFileName } = require("./remote-character-download.cjs");
 const {
   STANDARD_RESOLUTIONS,
@@ -403,6 +413,7 @@ function normalizeSettings(settings = {}) {
     portablePackageTypes,
     characterCardLoadOptions,
     startupView: allowedStartupViews.has(startupView) ? startupView : "start",
+    language: settings.language === "zh-CN" ? "zh-CN" : "en-US",
     favoriteCardTheme: allowedFavoriteCardThemes.has(favoriteCardTheme) ? favoriteCardTheme : "gold",
     checkDatabaseChangesOnStartup: settings.checkDatabaseChangesOnStartup !== false,
     databaseWorkerCount,
@@ -3232,7 +3243,7 @@ function createWorkbenchProject(payload = {}) {
 }
 
 handleDesktopRequest("dialog:selectDirectory", async (_event, title, defaultPath, multiple = false) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     defaultPath: typeof defaultPath === "string" && defaultPath.trim() ? defaultPath : undefined,
     properties: multiple ? ["openDirectory", "multiSelections"] : ["openDirectory"]
@@ -3242,7 +3253,7 @@ handleDesktopRequest("dialog:selectDirectory", async (_event, title, defaultPath
 });
 
 handleDesktopRequest("dialog:selectPackageFile", async (_event, title) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     properties: ["openFile"],
     filters: [
@@ -3253,7 +3264,7 @@ handleDesktopRequest("dialog:selectPackageFile", async (_event, title) => {
 });
 
 handleDesktopRequest("dialog:selectUnity3dFile", async (_event, title) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     properties: ["openFile"],
     filters: [
@@ -3269,7 +3280,7 @@ handleDesktopRequest("dialog:saveUnity3dFile", async (_event, title, defaultName
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
     .replace(/[. ]+$/g, "") || "export.unity3d";
   const suggestedName = safeName.toLowerCase().endsWith(".unity3d") ? safeName : `${safeName}.unity3d`;
-  const result = await dialog.showSaveDialog({
+  const result = await showLocalizedDialog("showSaveDialog", {
     title: title || "导出 Unity3D",
     defaultPath: suggestedName,
     filters: [
@@ -3284,7 +3295,7 @@ handleDesktopRequest("dialog:saveUnity3dFile", async (_event, title, defaultName
 
 handleDesktopRequest("dialog:selectImageFile", async (_event, title, defaultPath) => {
   const resolvedDefaultPath = defaultPath ? path.resolve(String(defaultPath)) : undefined;
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     defaultPath: resolvedDefaultPath
       && fs.existsSync(resolvedDefaultPath)
@@ -3301,7 +3312,7 @@ handleDesktopRequest("dialog:selectImageFile", async (_event, title, defaultPath
 
 handleDesktopRequest("dialog:selectWallpaperFile", async (_event, title, defaultPath) => {
   const resolvedDefaultPath = defaultPath ? path.resolve(String(defaultPath)) : undefined;
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title: title || "选择应用壁纸",
     defaultPath: resolvedDefaultPath
       && fs.existsSync(resolvedDefaultPath)
@@ -3348,7 +3359,7 @@ handleDesktopRequest("wallpaper:readImage", async (_event, filePath) => {
 });
 
 handleDesktopRequest("dialog:selectImageForCrop", async (_event, title) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     properties: ["openFile"],
     filters: [
@@ -3384,7 +3395,7 @@ handleDesktopRequest("dialog:selectImageForCrop", async (_event, title) => {
 });
 
 handleDesktopRequest("dialog:selectBlenderExecutable", async (_event, title) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     properties: ["openFile"],
     filters: [
@@ -3397,7 +3408,7 @@ handleDesktopRequest("dialog:selectBlenderExecutable", async (_event, title) => 
 handleDesktopRequest("dialog:selectWorkbenchFbx", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
-    const result = await dialog.showOpenDialog({
+    const result = await showLocalizedDialog("showOpenDialog", {
       title: "选择要去除骨骼的 FBX",
       defaultPath: projectPath,
       properties: ["openFile"],
@@ -3420,7 +3431,7 @@ handleDesktopRequest("dialog:selectWorkbenchFbx", async (_event, payload = {}) =
 handleDesktopRequest("dialog:selectFbxReference", async (_event, payload = {}) => {
   try {
     const defaultPath = path.resolve(String(payload.defaultPath || ""));
-    const result = await dialog.showOpenDialog({
+    const result = await showLocalizedDialog("showOpenDialog", {
       title: String(payload.title || "选择 FBX 骨架来源"),
       defaultPath: fs.existsSync(defaultPath) && fs.statSync(defaultPath).isDirectory()
         ? defaultPath
@@ -3444,7 +3455,7 @@ handleDesktopRequest("dialog:selectFbxReference", async (_event, payload = {}) =
 });
 
 handleDesktopRequest("dialog:selectSb3UtilityExecutable", async (_event, title) => {
-  const result = await dialog.showOpenDialog({
+  const result = await showLocalizedDialog("showOpenDialog", {
     title,
     properties: ["openFile"],
     filters: [
@@ -3467,7 +3478,7 @@ handleDesktopRequest("dialog:promptText", async (_event, title, message, default
   if (!window) {
     return "";
   }
-  const result = await dialog.showMessageBox(window, {
+  const result = await showLocalizedDialog("showMessageBox", window, {
     type: "question",
     buttons: ["取消", "确定"],
     defaultId: 1,
@@ -3526,8 +3537,8 @@ handleDesktopRequest("remote:downloadCharacterCard", async (event, payload = {})
     };
     const owner = BrowserWindow.fromWebContents(event.sender);
     const selection = owner
-      ? await dialog.showSaveDialog(owner, options)
-      : await dialog.showSaveDialog(options);
+      ? await showLocalizedDialog("showSaveDialog", owner, options)
+      : await showLocalizedDialog("showSaveDialog", options);
     if (selection.canceled || !selection.filePath) return { ok: true, canceled: true };
     return await downloadRemoteCharacterCard(cardId, selection.filePath, (url, requestOptions) => electronNet.fetch(url, requestOptions), cardType);
   } catch (error) {
@@ -3713,7 +3724,7 @@ handleDesktopRequest("workbench:exportProcessedTexture", async (_event, payload 
       .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
       .replace(/[. ]+$/g, "") || "texture.png";
     const suggestedName = safeName.toLowerCase().endsWith(".png") ? safeName : `${safeName}.png`;
-    const result = await dialog.showSaveDialog({
+    const result = await showLocalizedDialog("showSaveDialog", {
       title: "导出 SB3Utility PNG 贴图",
       defaultPath: path.join(projectPath, suggestedName),
       filters: [{ name: "PNG Texture", extensions: ["png"] }]

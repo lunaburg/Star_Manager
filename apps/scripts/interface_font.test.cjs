@@ -75,7 +75,9 @@ test("the actual Settings template offers only the default font and current impo
     auxiliaryModDirectory: { busy: false, error: "", message: "" },
     startCoverSource: "/cover.png", wallpaperSource: "/wallpaper.png"
   };
-  let html = await renderToString(createSSRApp(mod.exports.default, { ctx }));
+  const settingsApp = createSSRApp(mod.exports.default, { ctx });
+  settingsApp.config.globalProperties.$t = value => value;
+  let html = await renderToString(settingsApp);
   assert.match(html, /aria-label="界面字体"/);
   assert.match(html, /<select value="Microsoft YaHei UI" aria-label="界面字体"/);
   let fontSelect = html.match(/<select[^>]*aria-label="界面字体"[^>]*>([\s\S]*?)<\/select>/)[1];
@@ -89,7 +91,9 @@ test("the actual Settings template offers only the default font and current impo
   ctx.interfaceFontDraft.uiFontFile = `${"a".repeat(64)}.ttf`;
   ctx.interfaceFontDraft.uiFontLabel = "自选字体.ttf";
   ctx.interfaceFontDirty = true;
-  html = await renderToString(createSSRApp(mod.exports.default, { ctx }));
+  const importedFontApp = createSSRApp(mod.exports.default, { ctx });
+  importedFontApp.config.globalProperties.$t = value => value;
+  html = await renderToString(importedFontApp);
   assert.match(html, /<select value="__imported__" aria-label="界面字体"/);
   assert.match(html, /自选字体.ttf（待应用）/);
   fontSelect = html.match(/<select[^>]*aria-label="界面字体"[^>]*>([\s\S]*?)<\/select>/)[1];

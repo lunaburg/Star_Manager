@@ -29,6 +29,7 @@ The root directory is for repository-level files only. Keep application source, 
 - HS2 FBX 导入还必须验证所有正权重骨名能映射目标资源的真实 Transform；禁止把原本零权重的 `_end`、模型容器等辅助列填入稀疏拟合候选。不能仅凭 Blender 往返通过交付；T091 的六个缺失 Boneframe 故障和 SB3Utility 隔离导入/保存复验见上述专题文档。
 
 - `apps/docs/favorhide-thumbnail-badges.md`: HS2 FavorHide 1.2.7 配套服装/四类头发扩展、原插件范围补丁与收藏/隐藏/筛选/侧栏复用、常驻收藏星标/悬停操作入口、原 DLL 身份、池化绑定/空数据清除、状态同步、构建交付和实机验证边界。修改该扩展或排查收藏/隐藏错标时先查阅。
+- `apps/docs/frontend-ui/localization.md`: English/Chinese interface switching, persisted language, Vue display translation boundaries, shared catalog, Electron dialogs, translation checks, and raw diagnostic/documentation limits. Consult when changing language settings or interface translations.
 
 When gathering project context or learning how the app works, check the project documents under `apps/docs/` first. Useful entry points:
 

@@ -12,6 +12,7 @@ logRendererBoot("main.js module evaluation started");
 
 import { createApp } from "vue";
 import App from "./App.vue";
+import { installI18n } from "./i18n/index.js";
 import "./styles.css";
 import "./responsive.css";
 
@@ -27,6 +28,7 @@ window.addEventListener("error", event => {
 window.addEventListener("unhandledrejection", event => {
   console.error("[Unhandled Rejection]", event.reason?.stack || String(event.reason));
 });
+installI18n(app);
 logRendererBoot("createApp completed");
 
 app.mount("#app");

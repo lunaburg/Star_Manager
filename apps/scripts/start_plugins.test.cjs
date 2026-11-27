@@ -112,10 +112,12 @@ test('start-page switch renders conflicts as unavailable and shows discovered pa
     { relative_path: 'BepInEx/Plugins/a/HS2_Autosave.dll', enabled: true },
     { relative_path: 'BepInEx/Plugins/b/HS2_Autosave.dll', enabled: true }
   ];
-  const html = await renderToString(createSSRApp({
+  const app = createSSRApp({
     template: viewSource.slice(from, to),
     data: () => ({ ctx: { paths: { gameDir: 'D:/HS2' }, startPluginSettings: { loading: false, error: '', items: resolveStartPlugins(files) } } })
-  }));
+  });
+  app.config.globalProperties.$t = value => value;
+  const html = await renderToString(app);
   const buttons = html.match(/<button\b[^>]*>/g);
   assert.equal(buttons.length, 6);
   assert.equal(buttons.filter(button => /\sdisabled(?:[\s=>])/.test(button)).length, 5);

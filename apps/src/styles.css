@@ -623,6 +623,11 @@ small {
   grid-column: span 14;
 }
 
+/* English action labels need more width than the original Chinese labels. */
+html[lang="en-US"] .topbar:not(.topbar-item-library):not(.assembly-topbar) {
+  grid-template-columns: minmax(340px, 1fr) minmax(160px, 1fr) auto;
+}
+
 .topbar-item-kind-filter {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

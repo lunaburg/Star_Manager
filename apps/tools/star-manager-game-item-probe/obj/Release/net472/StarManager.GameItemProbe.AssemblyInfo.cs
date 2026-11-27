@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("StarManager.GameItemProbe")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("0.9.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.9.6+3ed0c96e068d3b6e3ed0f54c7ff9ca265b8b4209")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.9.6+d8e9507b62bd12548b035ae33413d85309de10df")]
 [assembly: System.Reflection.AssemblyProductAttribute("StarManager.GameItemProbe")]
 [assembly: System.Reflection.AssemblyTitleAttribute("StarManager.GameItemProbe")]
 [assembly: System.Reflection.AssemblyVersionAttribute("0.9.6.0")]

@@ -70,6 +70,7 @@ const { ctx } = defineProps({
                 <div class="module-head"><h2>工具</h2></div>
                 <div class="action-list">
                   <button class="action-item action-item--import" @click="ctx.importExternalZipmods"><span><strong>导入外部模组</strong><small>扫描 zipmod 和标准结构的 zip，诊断并保留更完整版本。</small></span><span>→</span></button>
+                  <button class="action-item action-item--store" :disabled="ctx.isBusy" @click="ctx.openStoreZipmodsPrompt"><span><strong>模组转为仅储存</strong><small>递归扫描所选目录，将压缩过的 zipmod 转为仅储存格式。</small></span><span>→</span></button>
                   <button class="action-item action-item--organize" @click="ctx.openOrganizeAllPrompt"><span><strong>一键整理</strong><small>将 mods 下全部 zipmod 移入对应的作者子目录。</small></span><span>→</span></button>
                   <button class="action-item action-item--card-cleanup" @click="ctx.openDuplicateClothingPrompt"><span><strong>人物卡清理</strong><small>分析服装依赖重复度，找出可以移入回收站的重复人物卡。</small></span><span>→</span></button>
                 </div>
@@ -91,6 +92,19 @@ const { ctx } = defineProps({
                 </div>
               </section>
             </aside>
+          </div>
+          <div v-if="ctx.storeZipmodsPrompt.open" class="prompt-backdrop" @click.self="ctx.storeZipmodsPrompt.open = false">
+            <div class="prompt-panel store-zipmods-panel" role="dialog" aria-modal="true" aria-labelledby="store-zipmods-title">
+              <span class="risk-kicker">会改写模组文件</span>
+              <strong id="store-zipmods-title">模组转为仅储存</strong>
+              <p class="subtext">递归扫描所选目录中的 <code>.zipmod</code>，只改写包含压缩成员的归档；每个文件校验通过后才替换原文件。</p>
+              <div class="store-zipmods-path">{{ ctx.storeZipmodsPrompt.sourceDir }}</div>
+              <div v-if="ctx.storeZipmodsPrompt.error" class="prompt-error">{{ ctx.storeZipmodsPrompt.error }}</div>
+              <div class="prompt-actions">
+                <button type="button" :disabled="ctx.isBusy" @click="ctx.storeZipmodsPrompt.open = false">取消</button>
+                <button type="button" class="danger-action" :disabled="ctx.isBusy" @click="ctx.submitStoreZipmods">确认转换</button>
+              </div>
+            </div>
           </div>
           <div v-if="ctx.duplicateClothingPrompt.open" class="task-drawer-backdrop" @click.self="ctx.duplicateClothingPrompt.open = false">
             <aside class="task-drawer duplicate-clothing-drawer" role="dialog" aria-modal="true" aria-labelledby="duplicate-clothing-title">

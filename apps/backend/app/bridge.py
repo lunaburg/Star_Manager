@@ -38,6 +38,7 @@ from star_manager.services.mod_database import (
     bulk_repack_zipmods_unity3d_lzma,
     bulk_repair_zipmods_unity3d_from_game,
     build_database,
+    index_imported_zipmods,
     index_single_zipmod,
     cleanup_duplicate_zipmods,
     delete_mod_item,
@@ -46,6 +47,7 @@ from star_manager.services.mod_database import (
     export_zipmods,
     import_zipmod_item_thumbnail,
     list_mod_items,
+    repack_zipmods_to_store,
     update_zipmod_manifest_author,
 )
 from star_manager.services.mod_database_assets import (
@@ -57,7 +59,10 @@ from star_manager.services.mod_database_assets import (
     unity3d_reference_paths,
 )
 from star_manager.services.remote_mod_completion import RemoteDownloadCancelled, download_card_missing_mods
-from star_manager.services.mod_database_core import init_db
+from star_manager.services.mod_database_core import (
+    DATABASE_BUILDER_VERSION, init_db, read_auxiliary_mod_dirs, set_database_metadata,
+)
+from star_manager.services.studio_thumbnails import complete_studio_thumbnails
 from star_manager.services.mod_workflow import ExtractOptions, WorkflowReporter, extract_mods, search_ais_cards, sort_mods
 
 
@@ -82,6 +87,7 @@ class TaskState:
     total_bytes: int = 0
     current_file: str = ""
     phase_message: str = ""
+    file_progress: dict = field(default_factory=dict)
     finished_at: float = 0
     messages_truncated: int = 0
 
@@ -108,6 +114,7 @@ class TaskState:
             "total_bytes": self.total_bytes,
             "current_file": self.current_file,
             "phase_message": self.phase_message,
+            "file_progress": self.file_progress,
             "cancel_requested": self.cancel_requested,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -187,6 +194,7 @@ SUPPORTED_TASK_TYPES = {
     "bulk_export_zipmods",
     "bulk_organize_zipmods",
     "organize_all_zipmods_by_author",
+    "repack_zipmods_to_store",
     "bulk_cleanup_duplicate_zipmods",
     "bulk_delete_zipmods",
     "bulk_delete_character_cards",
@@ -196,6 +204,7 @@ SUPPORTED_TASK_TYPES = {
     "bulk_repack_zipmods_unity3d_lzma",
     "bulk_update_zipmod_authors",
     "bulk_apply_item_thumbnail",
+    "complete_studio_thumbnails",
     "bulk_delete_error_items",
 }
 
@@ -263,6 +272,7 @@ SUPPORTED_API_ROUTES = {
     "/mods/items/<id>/open-unity3d",
     "/mods/items/<id>/export-unity3d",
     "/mods/items/<id>/model-preview",
+    "/mods/items/<id>/unity-preview",
     "/mods/items/<id>/delete",
     "/mods/zipmods",
     "/library/cards/missing-mods",
@@ -275,7 +285,7 @@ SUPPORTED_API_ROUTES = {
     "/tasks/<task_id>/control",
 }
 
-BACKEND_REVISION = "sims4-workbench-tpose-mesh-v2-unity3d-preprocess-v1-game-item-probe-v2-hair-slots-card-load-v1-map-replace-v1-unity3d-export-v1-trash-v2-card-single-delete-v1-scene-remote-completion-v1-weighted-database-progress-v1-pending-delete-v1-import-perf-v1"
+BACKEND_REVISION = "sims4-workbench-tpose-mesh-v2-unity3d-preprocess-v1-game-item-probe-v2-hair-slots-card-load-v1-map-replace-v1-unity3d-export-v1-trash-v2-card-single-delete-v1-scene-remote-completion-v1-weighted-database-progress-v1-pending-delete-v1-import-perf-v1-auto-update-v1-unity-preview-v3"
 MAX_TASK_MESSAGES = 400
 
 # The database task's top-bar progress is a weighted estimate of the phase
@@ -363,12 +373,15 @@ def _safe_author_directory(author: str) -> str:
     return name[:120].rstrip(" .") or "未知作者"
 
 
-def organize_all_zipmods_by_author(game_dir: str, reporter: WorkflowReporter) -> dict:
+def organize_all_zipmods_by_author(
+    game_dir: str, reporter: WorkflowReporter, *, auxiliary_mod_dirs: tuple[str, ...] = (),
+) -> dict:
     game_root = Path(game_dir).expanduser().resolve()
     if not is_hs2_game_dir(game_root):
         raise ValueError("请先选择有效的 HS2 游戏目录。")
 
     mods_root = (game_root / "mods").resolve()
+    auxiliary_roots = {Path(directory).resolve() for directory in auxiliary_mod_dirs}
     author_root = (mods_root / "StandardEditionAuthor").resolve()
     zipmod_paths = sorted(
         (path.resolve() for path in mods_root.rglob("*.zipmod") if path.is_file()),
@@ -416,6 +429,8 @@ def organize_all_zipmods_by_author(game_dir: str, reporter: WorkflowReporter) ->
         key=lambda path: len(path.parts),
         reverse=True,
     ):
+        if directory in auxiliary_roots:
+            continue
         try:
             directory.rmdir()
             removed_empty_dirs.append(str(directory))
@@ -643,6 +658,7 @@ def item_filter_payload(payload: dict) -> dict:
         "search": str(payload.get("search") or ""),
         "kind": str(payload.get("kind") or ""),
         "author": str(payload.get("author") or ""),
+        "author_missing": str(payload.get("author_missing") or "").lower() in {"1", "true"},
         "status": "error",
         "usage": str(payload.get("usage") or ""),
     }
@@ -793,6 +809,11 @@ def _database_worker_options(payload: dict) -> dict[str, object]:
     return {"worker_count": payload.get("worker_count")}
 
 
+def _mod_directory_options(payload: dict) -> dict[str, tuple[str, ...]]:
+    directories = read_auxiliary_mod_dirs(payload)
+    return {"auxiliary_mod_dirs": directories} if directories else {}
+
+
 def _duplicate_ids_for_guid(guid: str, db_path: Path) -> list[int]:
     resolved = db_path.resolve()
     conn = sqlite3.connect(resolved)
@@ -917,6 +938,7 @@ def _repair_imported_zipmod_unity3d(
 
 
 def _import_external_zipmods(task: TaskState, payload: dict, reporter: WorkflowReporter) -> dict:
+    import_started_at = perf_counter()
     game_dir = Path(str(payload.get("game_dir") or "")).resolve()
     source_dir = Path(str(payload.get("source_dir") or payload.get("input_dir") or "")).resolve()
     db_path = Path(str(payload.get("db_path") or DEFAULT_DB_PATH)).resolve()
@@ -981,12 +1003,17 @@ def _import_external_zipmods(task: TaskState, payload: dict, reporter: WorkflowR
     external_unity3d_index = _external_unity3d_index(source_dir) if candidate_paths else {}
     database_progress_messages = 0
     database_progress_finished_reported = False
+    database_progress_start, database_progress_end = 25, 70
+    database_stats: dict = {}
+    final_database_stats: dict = {}
+    card_stats: dict = {}
 
     def report_import_database_progress(value: int, message: str) -> None:
         """Keep the import task responsive while the database writes many rows."""
         nonlocal database_progress_messages, database_progress_finished_reported
         database_progress_messages += 1
-        reporter.progress(25 + value * 0.45, 100)
+        reporter.progress(max(task.progress, database_progress_start + value / 100 *
+                              (database_progress_end - database_progress_start)), 100)
         should_report = (
             database_progress_messages == 1
             or database_progress_messages % 100 == 0
@@ -1065,13 +1092,14 @@ def _import_external_zipmods(task: TaskState, payload: dict, reporter: WorkflowR
             reporter.message(f"Copied {index}/{total} external zipmod candidate(s) into game mods")
 
     if copied:
-        reporter.message("Rebuilding database after import copy")
-        build_database(
+        reporter.message("Indexing imported zipmods without scanning the full library")
+        database_stats = index_imported_zipmods(
             game_dir,
             db_path,
             thumbnail_dir,
+            [Path(item["target_path"]) for item in copied],
             report_import_database_progress,
-            mode="incremental",
+            **_mod_directory_options(payload),
             **_database_worker_options(payload),
         )
 
@@ -1171,25 +1199,34 @@ def _import_external_zipmods(task: TaskState, payload: dict, reporter: WorkflowR
         if should_report_step(index, guid_total):
             reporter.message(f"Compared {index}/{guid_total} imported GUIDs; promoted {len(promoted)}, skipped {len(skipped)}")
 
-    reporter.progress(96, 100)
+    reporter.progress(94, 100)
     if copied or imported_cards:
-        reporter.message("Refreshing database after duplicate decisions")
         if copied and duplicate_refresh_required:
-            build_database(
+            reporter.message("Updating affected resource providers after duplicate decisions")
+            database_progress_start, database_progress_end = 94, 97
+            final_database_stats = index_imported_zipmods(
                 game_dir,
                 db_path,
                 thumbnail_dir,
+                [Path(item["target_path"]) for item in copied],
                 report_import_database_progress,
-                mode="incremental",
+                affected_mod_guids=processed_guids,
+                **_mod_directory_options(payload),
                 **_database_worker_options(payload),
             )
-        reporter.message("Refreshing character card dependencies after import")
-        build_card_database(
+        reporter.message("Updating imported cards and dependencies affected by imported mods")
+        card_stats = build_card_database(
             game_dir,
             db_path,
             preview_dir,
-            lambda _value, message: reporter.message(message),
+            lambda value, message: reporter.progress(max(task.progress, 97 + value * 0.03), 100),
             mode="incremental",
+            affected_mod_guids=sorted(
+                set(database_stats.get("affected_mod_guids") or [])
+                | set(final_database_stats.get("affected_mod_guids") or [])
+                | {str(item["guid"]) for item in promoted}
+            ),
+            target_card_paths=[Path(item["target_path"]) for item in imported_cards],
             **_database_worker_options(payload),
         )
 
@@ -1218,6 +1255,10 @@ def _import_external_zipmods(task: TaskState, payload: dict, reporter: WorkflowR
         "cleaned_count": len(cleaned),
         "skipped_count": len(skipped),
         "failure_count": len(failures),
+        "database_stats": database_stats,
+        "final_database_stats": final_database_stats,
+        "card_stats": card_stats,
+        "timings": {"import_total_ms": round((perf_counter() - import_started_at) * 1000, 2)},
         "invalid": invalid,
         "unity3d_repaired": unity3d_repaired,
         "imported_cards": imported_cards,
@@ -1258,6 +1299,7 @@ def run_task(task: TaskState, payload: dict) -> None:
                     output_dir=str(payload.get("output_dir") or ""),
                     card_paths=set(payload.get("card_paths") or []),
                     zipmod_extract_mode=str(payload.get("zipmod_extract_mode") or "copy"),
+                    auxiliary_mod_dirs=read_auxiliary_mod_dirs(payload),
                 ),
                 reporter,
             )
@@ -1318,7 +1360,12 @@ def run_task(task: TaskState, payload: dict) -> None:
                 report_database_progress,
                 mode=mode,
                 worker_count=payload.get("worker_count"),
+                finalize_version=False,
+                **_mod_directory_options(payload),
             )
+            mode = str(stats.get("mode") or mode)
+            if mode == "full":
+                known_card_changes = None
             reporter.message("Building character card database")
 
             def report_card_database_progress(value: int, message: str) -> None:
@@ -1336,6 +1383,14 @@ def run_task(task: TaskState, payload: dict) -> None:
                 worker_count=payload.get("worker_count"),
                 known_card_changes=known_card_changes,
             )
+            if mode == "full":
+                version_conn = sqlite3.connect(db_path)
+                try:
+                    with version_conn:
+                        set_database_metadata(version_conn, "database_version", DATABASE_BUILDER_VERSION)
+                finally:
+                    version_conn.close()
+                stats["database_version"] = DATABASE_BUILDER_VERSION
             mod_timings = stats.get("timings") if isinstance(stats.get("timings"), dict) else {}
             card_timings = card_stats.get("timings") if isinstance(card_stats.get("timings"), dict) else {}
             timings = {
@@ -1372,7 +1427,6 @@ def run_task(task: TaskState, payload: dict) -> None:
             reporter.message(f"Thumbnail cache: {thumbnail_dir.resolve()}")
             if stats.get("thumbnail_profile_log"):
                 reporter.message(f"Thumbnail profile log: {stats['thumbnail_profile_log']}")
-            reporter.message(f"Card preview cache: {preview_dir.resolve()}")
         elif task.task_type == "index_single_zipmod":
             game_dir = str(payload.get("game_dir") or "")
             zipmod_path = str(payload.get("zipmod_path") or "")
@@ -1388,13 +1442,17 @@ def run_task(task: TaskState, payload: dict) -> None:
                 reporter.progress(value, 100)
                 reporter.message(message)
 
-            stats = index_single_zipmod(
-                Path(game_dir),
-                db_path,
-                thumbnail_dir,
-                Path(zipmod_path),
-                report_single_zipmod_progress,
-            )
+            directory_options = _mod_directory_options(payload)
+            if directory_options:
+                stats = index_imported_zipmods(
+                    Path(game_dir), db_path, thumbnail_dir, [Path(zipmod_path)],
+                    report_single_zipmod_progress, **directory_options, **_database_worker_options(payload),
+                )
+            else:
+                stats = index_single_zipmod(
+                    Path(game_dir), db_path, thumbnail_dir, Path(zipmod_path),
+                    report_single_zipmod_progress,
+                )
             card_stats = rebuild_affected_character_cards(
                 game_dir,
                 db_path,
@@ -1437,6 +1495,7 @@ def run_task(task: TaskState, payload: dict) -> None:
                 task.total_bytes = max(0, int(details.get("total_bytes") or 0))
                 task.current_file = str(details.get("current_file") or "")
                 task.phase_message = message
+                task.file_progress = details.get("file_progress") or {}
                 task.updated_at = time()
 
             task.data = download_card_missing_mods(
@@ -1503,7 +1562,6 @@ def run_task(task: TaskState, payload: dict) -> None:
                 "stats": stats,
             }
             reporter.message(f"Character card database created: {db_path.resolve()}")
-            reporter.message(f"Card preview cache: {preview_dir.resolve()}")
         elif task.task_type == "import_external_zipmods":
             task.data = _import_external_zipmods(task, payload, reporter)
             reporter.message(str(task.data.get("message") or "External zipmod import completed"))
@@ -1590,7 +1648,8 @@ def run_task(task: TaskState, payload: dict) -> None:
             task.data = result
         elif task.task_type == "organize_all_zipmods_by_author":
             game_dir = str(payload.get("game_dir") or "")
-            result = organize_all_zipmods_by_author(game_dir, reporter)
+            directory_options = _mod_directory_options(payload)
+            result = organize_all_zipmods_by_author(game_dir, reporter, **directory_options)
             reporter.message("文件整理完成，正在刷新本地索引")
 
             def report_database_progress(value: int, message: str) -> None:
@@ -1603,6 +1662,7 @@ def run_task(task: TaskState, payload: dict) -> None:
                 Path(str(payload.get("thumbnail_dir") or DEFAULT_THUMBNAIL_DIR)),
                 report_database_progress,
                 mode="incremental",
+                **directory_options,
                 **_database_worker_options(payload),
             )
             result["stats"] = stats
@@ -1612,6 +1672,36 @@ def run_task(task: TaskState, payload: dict) -> None:
                 f"无需移动 {result['unchanged_count']} 个，"
                 f"删除空目录 {result['removed_empty_dir_count']} 个，失败 {result['failure_count']} 个"
             )
+        elif task.task_type == "repack_zipmods_to_store":
+            source_dir = str(payload.get("source_dir") or "")
+            task.title = "转换模组为仅储存"
+            reporter.message(f"正在递归扫描模组目录：{source_dir}")
+            task.data = {
+                "status": "running",
+                "source_dir": source_dir,
+                "scanned_count": 0,
+                "convertible_count": 0,
+                "processed_count": 0,
+                "converted_count": 0,
+                "unchanged_count": 0,
+                "failure_count": 0,
+            }
+
+            def report_store_progress(index: int, total: int, progress: dict) -> None:
+                set_step_progress(task, index, max(total, 1), start=5, end=95)
+                task.data = {**task.data, **progress}
+                if index and should_report_step(index, max(total, 1)):
+                    reporter.message(
+                        f"已处理 {index}/{total} 个 zipmod，转换 "
+                        f"{progress.get('converted_count', 0)}/{progress.get('convertible_count', 0)} 个"
+                    )
+
+            task.data = repack_zipmods_to_store(source_dir, progress_callback=report_store_progress)
+            reporter.message(str(task.data.get("message") or "模组压缩方式转换完成"))
+            for failure in task.data.get("failures") or []:
+                reporter.message(f"跳过 {failure.get('path')}: {failure.get('error')}")
+            if not task.data.get("ok"):
+                raise ValueError(task.data.get("message") or "模组压缩方式转换失败")
         elif task.task_type == "bulk_repair_zipmods_unity3d":
             zipmod_ids = parse_zipmod_ids(payload.get("zipmod_ids") or [])
             task.title = "Repair selected zipmods"
@@ -1643,19 +1733,38 @@ def run_task(task: TaskState, payload: dict) -> None:
             zipmod_ids = parse_zipmod_ids(payload.get("zipmod_ids") or [])
             task.title = "Recompress selected zipmods"
             reporter.message(f"Recompressing unity3d files for {len(zipmod_ids)} zipmod(s)")
+            task.data = {
+                "status": "running",
+                "selected_count": len(zipmod_ids),
+                "processed_count": 0,
+                "repaired_count": 0,
+                "partial_count": 0,
+                "recovered_count": 0,
+                "repacked_file_count": 0,
+                "file_replaced_count": 0,
+                "recovery_pending_count": 0,
+                "member_skipped_count": 0,
+                "skipped_count": 0,
+                "failure_count": 0,
+            }
 
-            def report_repack_progress(index: int, total: int, zipmod_id: int) -> None:
+            def report_repack_progress(index: int, total: int, zipmod_id: int, progress: dict) -> None:
                 set_step_progress(task, index, total, start=5, end=95)
+                task.data = {**task.data, **progress}
                 if should_report_step(index, total):
-                    reporter.message(f"Recompressed {index}/{total} zipmods; latest id {zipmod_id}")
+                    reporter.message(f"Processed {index}/{total} zipmods; latest id {zipmod_id}")
 
             task.data = bulk_repack_zipmods_unity3d_lzma(
                 zipmod_ids,
                 progress_callback=report_repack_progress,
             )
             reporter.message(str(task.data.get("message") or "unity3d recompression completed"))
+            for entry in (task.data.get("partial") or []) + (task.data.get("failures") or []):
+                reporter.message(f"Zipmod {entry['id']} [{entry.get('stage', 'unknown')}]: {entry.get('error') or entry.get('message')}")
+                for member in entry.get("member_skipped") or []:
+                    reporter.message(f"  {member['path']}: {member['error']}")
             if not task.data["ok"]:
-                raise ValueError("unity3d recompression failed")
+                raise ValueError(task.data.get("message") or "unity3d recompression failed")
             record_achievement_event(
                 "repairs",
                 int(task.data.get("repacked_file_count") or 0),
@@ -1934,6 +2043,24 @@ def run_task(task: TaskState, payload: dict) -> None:
             }
             if not task.data["ok"]:
                 raise ValueError("Author update failed")
+        elif task.task_type == "complete_studio_thumbnails":
+            reporter.title("工作室物品缩略图补全")
+            task.data = complete_studio_thumbnails(
+                Path(str(payload.get("game_dir") or "")),
+                Path(str(payload.get("db_path") or DEFAULT_DB_PATH)),
+                Path(str(payload.get("thumbnail_dir") or DEFAULT_THUMBNAIL_DIR)),
+                progress_callback=lambda value, message: (
+                    reporter.progress(value, 100), reporter.message(message)
+                ),
+                item_ids=([int(value) for value in payload["item_ids"]]
+                          if "item_ids" in payload else None),
+            )
+            reporter.message(
+                f"补全 {task.data['completed_count']} 个，已有 {task.data['existing_count']} 个，"
+                f"未找到 {task.data['missing_count']} 个，歧义 {task.data['ambiguous_count']} 个，"
+                f"跳过 {task.data['skipped_count']} 个，失败 {task.data['failure_count']} 个，"
+                f"归档读取失败 {task.data['archive_failure_count']} 个"
+            )
         elif task.task_type == "bulk_apply_item_thumbnail":
             source_image = Path(str(payload.get("source_image_path") or "")).resolve()
             target_item_ids = parse_item_ids(payload.get("target_item_ids") or [])

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <CecilPath Condition="'$(CecilPath)' == ''">$(UserProfile)\.nuget\packages\coverlet.collector\6.0.0\build\netstandard1.0\Mono.Cecil.dll</CecilPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Mono.Cecil"><HintPath>$(CecilPath)</HintPath></Reference>
+  </ItemGroup>
+</Project>

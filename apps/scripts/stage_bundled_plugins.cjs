@@ -9,8 +9,9 @@ const root = path.join(__dirname, "..");
 const bundledDirectory = path.join(root, "tools", "StarManager");
 const pluginProjects = new Map([
   ["StarManager.CardMetadata.dll", "star-manager-card-metadata-plugin"],
-  ["StarManager.CharacterCardReadProbe.dll", "star-manager-character-card-read-probe"],
-  ["StarManager.GameItemProbe.dll", "star-manager-game-item-probe"]
+  ["StarManager.CharacterCardDirectoryCache.dll", "star-manager-character-card-directory-cache"],
+  ["StarManager.GameItemProbe.dll", "star-manager-game-item-probe"],
+  ["StarManager.ThumbnailCache.dll", "star-manager-thumbnail-cache"]
 ]);
 
 function isFile(filePath) {

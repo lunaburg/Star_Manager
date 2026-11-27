@@ -1,7 +1,8 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { cloneMannequinModel } from "../modelPreviewAssets.js";
 import LoadingAnimation from "./LoadingAnimation.vue";
+import UnityModelPreview from "./UnityModelPreview.vue";
 
 const props = defineProps({
   itemId: { type: [Number, String], default: null },
@@ -13,6 +14,8 @@ const props = defineProps({
   autoLoad: { type: Boolean, default: false },
 });
 const emit = defineEmits(["ready-change"]);
+const unityViewer = ref(null);
+const useUnity = computed(() => Boolean(props.itemId && !props.modelUrl && !props.previewLoader && window.desktopApi?.openUnityPreview));
 const canvasHost = ref(null);
 const backgroundListbox = ref(null);
 const lightingListbox = ref(null);
@@ -606,30 +609,39 @@ async function renderModel(url, generation = previewGeneration) {
 }
 
 async function captureScreenshot() {
+  if (useUnity.value) return unityViewer.value.captureScreenshot();
   if (state.value !== "ready" || !scene || !camera) throw new Error("请先加载 3D 模型");
+  const generation = previewGeneration;
   const THREE = await import("three");
+  if (!isCurrentPreview(generation) || state.value !== "ready" || !scene || !camera) {
+    throw new Error("3D 预览已切换，请重新截图");
+  }
   const captureRenderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-  captureRenderer.setPixelRatio(1);
-  captureRenderer.setSize(512, 512, false);
-  captureRenderer.outputColorSpace = THREE.SRGBColorSpace;
-  captureRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-  captureRenderer.toneMappingExposure = 1.05;
   const previousAspect = camera.aspect;
-  camera.aspect = 1;
-  camera.updateProjectionMatrix();
-  captureRenderer.render(scene, camera);
-  const dataUrl = captureRenderer.domElement.toDataURL("image/png");
-  camera.aspect = previousAspect;
-  camera.updateProjectionMatrix();
-  captureRenderer.dispose();
-  captureRenderer.forceContextLoss();
-  return dataUrl;
+  try {
+    captureRenderer.setPixelRatio(1);
+    captureRenderer.setSize(512, 512, false);
+    captureRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    captureRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+    captureRenderer.toneMappingExposure = 1.05;
+    camera.aspect = 1;
+    camera.updateProjectionMatrix();
+    captureRenderer.render(scene, camera);
+    return captureRenderer.domElement.toDataURL("image/png");
+  } finally {
+    camera.aspect = previousAspect;
+    camera.updateProjectionMatrix();
+    captureRenderer.dispose();
+    captureRenderer.forceContextLoss();
+  }
 }
 
 async function loadPreview() {
+  if (useUnity.value) { await nextTick(); return unityViewer.value?.loadPreview(); }
   if ((!props.itemId && !props.modelUrl && typeof props.previewLoader !== "function") || state.value === "loading") return;
   const generation = ++previewGeneration;
   state.value = "loading";
+  emit("ready-change", false);
   message.value = "正在解析 Unity 网格…";
   try {
     let url = props.modelUrl;
@@ -683,16 +695,17 @@ watch(() => [props.itemId, props.modelUrl, props.textureUrl, props.mannequinUrl,
   modelUrls.value = { default: "", half: "" };
   mannequinUrl.value = "";
   mannequinVisible.value = !props.modelUrl;
-  if (props.autoLoad) {
+  if (props.autoLoad && !useUnity.value) {
     await nextTick();
     loadPreview();
   }
 });
 onMounted(() => {
-  if (props.autoLoad) loadPreview();
+  if (props.autoLoad && !useUnity.value) loadPreview();
 });
 onBeforeUnmount(() => {
   previewGeneration += 1;
+  emit("ready-change", false);
   setExpanded(false);
   disposeViewer();
 });
@@ -700,7 +713,10 @@ defineExpose({ captureScreenshot, loadPreview });
 </script>
 
 <template>
-  <Teleport to="body" :disabled="!expanded">
+  <UnityModelPreview v-if="useUnity" ref="unityViewer" :item-id="itemId" :auto-load="autoLoad" @ready-change="emit('ready-change', $event)">
+    <template #viewport-actions><slot name="viewport-actions" /></template>
+  </UnityModelPreview>
+  <Teleport v-else to="body" :disabled="!expanded">
   <section class="model-preview-card" :class="[`is-${state}`, { 'is-expanded': expanded }]">
     <div ref="canvasHost" class="model-preview-canvas">
       <button
@@ -718,6 +734,7 @@ defineExpose({ captureScreenshot, loadPreview });
           <path d="M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5" />
         </svg>
       </button>
+      <slot v-if="state === 'ready'" name="viewport-actions" />
       <div v-if="state !== 'ready'" class="model-preview-placeholder">
         <LoadingAnimation v-if="state === 'loading'" class="model-preview-loading-animation" />
         <strong>{{ state === "error" ? "暂时无法显示" : "3D 模型预览" }}</strong>

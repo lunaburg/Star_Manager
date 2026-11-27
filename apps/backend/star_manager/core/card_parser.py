@@ -12,6 +12,9 @@ AIS_CARD_MARKERS = {"\u3010AIS_Chara\u3011", "\u3010AIS_Clothes\u3011"}
 MOD_ID_PATTERN = b"ModID"
 PNG_IEND_MARKER = b"IEND"
 UNIVERSAL_AUTO_RESOLVER_ID = "com.bepis.sideloader.universalautoresolver"
+UNCENSOR_SELECTOR_ID = "com.deathweasel.bepinex.uncensorselector"
+UNCENSOR_RESOURCE_FIELDS = {"body": "BodyGUID", "penis": "PenisGUID", "balls": "BallsGUID"}
+UNCENSOR_CATEGORY_PREFIX = "uncensor:"
 PROFILE_FIELDS = {
     "version",
     "sex",
@@ -224,6 +227,35 @@ def extract_auto_resolver_records_from_card(file_path: str) -> list[dict[str, An
     return extract_auto_resolver_records_from_card_data(card_data)
 
 
+def extract_character_dependency_records_from_card(file_path: str) -> list[dict[str, Any]]:
+    return extract_character_dependency_records(extract_png_extra_data(file_path))
+
+
+def extract_character_dependency_records(card_data: bytes) -> list[dict[str, Any]]:
+    if read_card_marker(card_data) != "【AIS_Chara】":
+        return []
+    block = get_card_block(card_data, "KKEx")
+    if not block:
+        return []
+    _, kkex = block
+    records = parse_auto_resolver_kkex(kkex)
+    if UNCENSOR_SELECTOR_ID.encode() not in kkex:
+        return records
+    unpacked = try_unpack_msgpack(kkex)
+    if not unpacked or unpacked[1] != len(kkex) or not isinstance(unpacked[0], dict):
+        return records
+    plugin_data = unpacked[0].get(UNCENSOR_SELECTOR_ID)
+    if not isinstance(plugin_data, list) or len(plugin_data) != 2 or not isinstance(plugin_data[1], dict):
+        return records
+
+    for role, field in UNCENSOR_RESOURCE_FIELDS.items():
+        value = plugin_data[1].get(field)
+        guid = value.strip() if isinstance(value, str) else ""
+        if guid:
+            records.append({"DependencyType": "uncensor", "CategoryNo": role, "Slot": guid, "Property": field})
+    return records
+
+
 def extract_auto_resolver_records_from_card_data(card_data: bytes) -> list[dict[str, Any]]:
     """Extract UAR records from already loaded AIS card bytes.
 
@@ -237,7 +269,10 @@ def extract_auto_resolver_records_from_card_data(card_data: bytes) -> list[dict[
     if not block:
         return []
 
-    _, kkex = block
+    return parse_auto_resolver_kkex(block[1])
+
+
+def parse_auto_resolver_kkex(kkex: bytes) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     position = 0
     plugin_bytes = UNIVERSAL_AUTO_RESOLVER_ID.encode("utf-8")

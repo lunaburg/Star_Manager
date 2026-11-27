@@ -55,14 +55,30 @@ Studio 自定义物品可以使用另一套列表目录，不应强行按角色�
 
 当前 Star Manager 通过独立 Studio 适配器读取 `abdata/studio/info/<作者>/ItemGroup_*.csv`、`ItemCategory_*.csv` 和 `ItemList_*.csv`。适配器先汇总 Group，再按 `ItemCategory_<category>_<group>.csv` 建立 Group/Category 映射，最后读取 ItemList，并将 `Manifest + Bundle + Object` 写入物品资源字段。英文工具表头和游戏原生日语表头均受支持：`管理番号/大きい項目/中間項目/名称/マニフェスト/バンドルパス/ファイルパス` 分别映射为 `ID/BigCategory/MidCategory/Name/Manifest/Bundle/Object`；Group/Category 的 `グループ番号/カテゴリー番号/名称` 也会映射为 `ID/Name`。Studio 条目统一使用 `kind = __studio_item__` 与 `item_domain = studio`；`BigCategory + MidCategory` 仅回填 Group/Category 显示信息，不参与分类筛选。
 
-Studio 条目不读取 `abdata/studio_thumbnails/`，不生成缩略图缓存，固定使用 `thumbnail_status = not_applicable`。因此 Studio 物品不会显示缩略图，也不会被归入缺失缩略图诊断。
+Studio 条目建库时读取自身 zipmod 的 `abdata/` 下符合 Quick Access Box 命名的 PNG（包括 `abdata/studio_thumbnails/`），成功后生成本地缓存并返回列表缩略图 URL。单物品详情“工具 → 补全工作室缩略图”使用上方 3D 预览的当前截图写回物品包，不触发全库 PNG 搜索。总览工具区的全库补全按钮已按用户要求移除。没有可用 PNG 时保留 `thumbnail_status = not_applicable` 和占位图，不计入缺失缩略图诊断。
+
+### 单物品使用 3D 预览截图（2026-11-17）
+
+- 先加载 3D 模型并调整视角、背景及灯光，再点击“补全”。复用 `ModelPreview.captureScreenshot()` 输出 512×512 PNG，通过 `/mods/items/:id/import-thumbnail` 保存。模型未就绪或正在保存时禁用按钮，失败在物品工具中显示错误；截图期间切换物品会拒绝保存，避免错配。
+- 工作室专用写回分支验证源包大小/时间/GUID、物品标识唯一性和 PNG 解码，在 `abdata/studio_thumbnails/<group:D8>-<category:D8>-<slot:D8>-<GUID哈希:X8>.png` 写入或替换图片。使用已有 ZIP 临时文件替换协议，替换前核对源版本和新成员字节；不修改 ItemList CSV、模型或其他成员内容。
+- 同步 zipmod 大小/修改时间和目标行缩略图字段，保持目标物品 ID、同模组其他行与缩略图缓存不变。返回完整工作室身份及新缓存 URL，界面原地更新列表/详情；再次截图替换同一归档成员并产生新缓存 URL。后续建库可从包内重新提取，适用于已有图的替换。
+- 后端 `complete_studio_thumbnails` 仍是离线 PNG 缺图扫描能力，可按 API 调用检索独立图片包；当前物品按钮不调用该任务。旧版 QAB 对 GUID 哈希命名的支持取决于其版本，本次仅验证管理器读取和写回，不宣称游戏内预览验证通过。
+- 验证：14 项后端专项测试包括 CSV/其他成员字节不变、其他物品缓存保留、坏图/过时源拒绝、重复截图 URL 更新和重新建库恢复；112 项 renderer 测试、18 项查询回归及前端构建通过。`scripts/smoke_studio_thumbnails.cjs` 使用真实 WebGL 与隔离 GLTF/IPC，验证未加载禁用、失败重试、512px 图片显示和黑色背景截图，报告/截图在 `apps/artifacts/studio-screenshot-ui-20261117/`。所有断言完成且 renderer errors 为空，但当前 Electron 进程仍返回已记录的退出码 1。未改真实游戏包，未重新打包 EXE。
+
+### 工作室缩略图提取与补全（2026-11-17）
+
+- **匹配规则**：按 `group:D8-category:D8-slot:D8-GUID稳定哈希:X8`、`group:D8-category:D8-合法化的原始名称`、`group:D8-category:D8-slot:D8` 顺序匹配。哈希按 C# UTF-16 字符计算；旧名称格式替换 Windows 非法文件名字符。相同键按 QAB 的最长成员路径优先；同优先级图片内容签名冲突、一个键对应多个已知物品时拒绝补全，避免错配。
+- **写入边界**：自动提取/离线 PNG 扫描仅写管理器数据库的缩略图字段和 `thumbnails/studio/` 缓存，不改 zipmod、CSV 或游戏文件；上方记录的手动 3D 截图会写回物品包。PNG 有签名、完整解码、32 MiB 和 64M 像素限制；缓存先写临时文件再原子替换。源物品包路径必须在所选游戏 `mods/` 内，大小、修改时间与 GUID 需要匹配数据库；过时或缺失的源跳过。数据库更新还检查原 `updated_at`，避免覆盖并发重建的记录。
+- **已有图片与恢复**：离线 PNG 扫描只补缺失缓存，保留已有图片；当前单物品按钮使用 3D 截图，可替换已有图。GET 丢失缓存恢复只读取物品自身包；独立缩略图包的恢复通过离线扫描 API 完成。更换独立缩略图包不会自动替换尚存的缓存。
+- **适用边界**：自动提取/离线扫描无需运行游戏或安装 QAB，不会自动从模型生成截图；手动截图见上方记录。全量/增量建库只读取本包 PNG，不为每个模组扫描整个游戏目录；独立图片包通过扫描 API 查找。本次不调整构建器版本，已有数据库可以直接补全。
+- **验证**：11 项后端专项测试覆盖建库、外包补图、冲突、坏图、过时源、缓存恢复和任务范围；真实数据库副本 2,537 项中补全 1,543 项，未找到 977 项，歧义 2 项，跳过 15 项，无图片/归档失败，SQLite 完整性检查通过，耗时约 15.3 秒。命令为 `python apps/scripts/verify_studio_thumbnail_completion.py --game-dir <游戏目录> --database <源库> --output <全新的隔离目录>`；脚本只备份源库并操作副本。
 
 ### 本次问题记录：嵌套 Studio 登记表
 
 - **背景与根因**：`[Joan6694]_Dynamic Bone Colliders.zipmod` 的 `ItemCategory_00_11.csv` 和 `ItemList_00_11_42.csv` 位于 `abdata/studio/info/Joan6694/dynamic_bone_colliders/`，且使用作者工具表头。旧解析器只按标准字段识别 ItemList，因此没有生成物品记录。
 - **解决方案**：Studio CSV 继续按 `abdata/studio/info/` 递归枚举；新增作者工具字段别名和大小写不敏感的表头归一化，并让 `categoryId` / `subcategoryId` 参与分类映射。
 - **验证结果**：样本解析得到 `item_id=694001`、名称 `[J694] Dynamic Bone Capsule Collider`、分类 `DB Colliders`、Prefab `Collider` 和 `studio/Joan6694/dynamic_bone_collider.unity3d`；新增回归测试覆盖嵌套目录和作者工具表头。
-- **适用边界**：仅扩展 Studio `ItemCategory` / `ItemList` 登记表解析；不会把 Studio 资源误当作角色服饰 CSV，也不会为 Studio 物品生成缩略图。
+- **适用边界**：该次修改仅扩展 Studio `ItemCategory` / `ItemList` 登记表解析；当时尚未生成缩略图，后续 PNG 提取见上方记录。
 
 已验证样本：[Hooh ammunition_go.zipmod 结构解析记录](hooh_ammunition_go_zipmod_analysis.md)。
 

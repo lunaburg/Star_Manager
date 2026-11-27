@@ -38,6 +38,8 @@ apps/backend/runtime/star_manager.sqlite
 
 ## zipmods 索引库
 
+数据库内容版本写入 `database_metadata` 的 `database_version` 键，与代码中的 `DATABASE_BUILDER_VERSION`（当前 `3`，初始为 `1`）比较。版本缺失或不一致必须全量重建；schema 自动迁移与单模组索引不升级内容版本。前端提示、强制模式、失败重试及人物卡阶段提交边界见[数据库与构建器版本](mod_database_change_detection.md#数据库与构建器版本2026-11-07)。
+
 ### 数据来源
 
 `zipmods` 只从 `manifest.xml` 和 zipmod 文件自身属性构建。
@@ -68,6 +70,8 @@ guid                manifest.xml 中的 guid
 name                manifest.xml 中的 name
 version             manifest.xml 中的 version
 author              manifest.xml 中的 author
+visibility          public / private / ''（未比对），按云端有效 GUID 索引判断
+mod_types_json      构建器识别的类型数组 JSON：normal / uncensor / shader / studio；未识别为 []
 file_path           zipmod 绝对路径
 relative_path       相对 mods 目录的路径
 file_name           zipmod 文件名
@@ -94,11 +98,45 @@ created_at          首次入库时间
 updated_at          最近更新时间
 ```
 
+### 工作室模组（2026-11-25，构建器版本 3）
+
+`studio` 表示至少有一条有效登记，且归档中的物品和地图登记全部为 Studio ItemList 物品（`__studio_item__`）或工作室地图（`__map_scene__`）。类型复用现有注册表解析。角色物品、本体 MapInfo、解码或着色器声明、注册表解析错误均排除该分类。有效的工作室登记可以引用外部资源，资源是否存在仍由原有诊断判断。构建器版本 `3` 全量重建旧库时将分类写入现有类型字段，适用于主包和重复包。
+
+### 模组类型入库（2026-11-07，构建器版本 2）
+
+**背景与根因**：解码/着色器类型原先仅在打开详情时由前端请求 manifest 判断，没有进入数据库，普通模组也没有明确分类。用户要求构建器先按模组用途分类。
+
+**识别规则**：`read_manifest()` 一次解析 XML，在 `ManifestData.mod_types` 中记录分类，只检查顶层节点的精确名称，不依赖节点文本、文件名、描述或 CSV 数量。
+
+| 类型代码 | 显示名称 | 判定 |
+| --- | --- | --- |
+| `uncensor` | 解码模组 | 含 `KK_UncensorSelector` |
+| `shader` | 着色器模组 | 含 `MaterialEditor`、`AI_MaterialEditor`、`HS2_MaterialEditor` 中任意一种 |
+| `normal` | 普通模组 | manifest 可解析，且不含上述特殊节点 |
+
+同时命中两类特殊节点时保存 `["uncensor", "shader"]`，不再加 `normal`；多个着色器节点只计一个类型。manifest 缺失、XML 无法解析或压缩包不可读时保存 `[]`，错误仍由原扫描状态表达，不能误归普通模组。
+
+**持久化与复用**：`zipmods.mod_types_json` 和 `duplicate_zipmods.mod_types_json` 使用 JSON 数组，默认 `[]`；旧库自动增列但不猜测旧记录类型。全量、新增/修改文件、单模组入库均写入分类；未变文件从 SQLite 恢复 `ManifestData.mod_types`，重复文件保留自身类型，成为主记录时不会继承原主文件类型。列表及写回响应的 `zipmod` 对象以 `mod_types` 字符串数组返回。详情“模组类型”直接读取该数组，显示三类名称，空数组显示 `-`，不再为展示类型额外打开 zipmod。
+
+**版本与边界**：版本 `2` 首次持久化模组类型。类型是模组级元数据，CSV 物品数沿用物品索引。列表筛选使用 `mod_type` 单值参数，按 JSON 数组成员在统计和分页前过滤，可组合作者、状态及使用情况。解码和着色器共存的模组可命中任一对应选项。未识别的 `[]` 仅显示在全部类型。UI 与验证见[模组类型筛选](../frontend-ui/main-layout.md#模组类型筛选2026-11-07)。
+
+**验证结果**：新增后端类型测试 8 项，覆盖三类/别名/混合类型、精确顶层节点、坏 manifest、列表及 manifest 响应、增量复用与类型变更、重复缓存成为主记录、旧 schema 与版本 1 升级、单模组索引；与已有定向回归合计 68 项通过。前端实际计算属性和详情模板 3 项及既有回归合计 98 项通过，生产构建通过。用户提供的 BDSM_BODY_D1、Glitch Shader、FurShader 三个真实包使用隔离副本建库，分别得到 `uncensor`、`shader`、`shader`；原包和用户实际数据库未修改。未进行完整 Electron 窗口实机目视验证。
+
 ### 唯一性
 
 推荐以 `guid` 作为 zipmod 的业务唯一定位。zipmod 可能因为整理、分类或用户手动移动而改变所在文件夹，但 `manifest.xml` 中的 `guid` 不应改变；扫描到相同 `guid` 时，应更新该记录的当前位置、文件名、大小、修改时间和扫描状态，而不是创建新的 zipmod 记录。
 
 `file_path` 表示当前文件位置，只用于打开文件、重扫和诊断，不作为 zipmod 的业务唯一键。
+
+### 建库后的公开 / 私有标记（2026-10-20）
+
+- **问题背景与根因**：原建库流程只保存本地 manifest、物品和资源诊断，没有记录本地模组是否出现在云端模组库中。
+- **解决方案**：`remote_mod_index.py` 共享云端索引路径、只读连接和 GUID 标准化规则。全量、增量（包括本地文件完全未变的快速路径）建库完成后，比对 `runtime/remote/remote_zipmod_index.sqlite` 的 `remote_zipmods`；只接受 `present = 1 AND manifest_status = 'ok'` 的记录，GUID 去首尾空白并忽略大小写。命中写 `zipmods.visibility = 'public'`，未命中写 `private`；无有效 manifest GUID 的内部 `__invalid__:` 记录按未命中处理，stale 记录不参与。
+- **单模组边界**：`index_single_zipmod()` 只查询并更新目标模组的公开性，不扫描或更新其它本地模组。相同 GUID 的不同文件名、版本共用公开性，判定不比较文件哈希或版本。
+- **迁移与异常**：旧 SQLite 自动增加 `visibility` 列，初始为空；云端索引缺失、损坏或表结构不兼容时保留所有原标记，新记录保持空值，UI 显示“未比对”，不会把索引故障当成全库私有。本地建库继续完成，任务统计 `remote_visibility` 返回 `unavailable` 和错误原因。正常返回 `public`、`private`、`updated` 数量，耗时写入 `timings.remote_visibility_ms`；`database_write_skipped` 仍只表示复用了本地模组/物品记录。
+- **展示**：列表 API 返回独立字段 `visibility`，模组详情显示“公开 / 私有 / 未比对”；列表的独立“公开性”列已按用户要求移除，不改变后台标记及既有正常、警告、错误诊断状态。
+- **验证结果**：新增 `test_mod_visibility.py` 的 8 项测试通过，覆盖 GUID 标准化、重复云端 GUID、非当前/无效条目、空索引、索引缺失/损坏/结构不兼容、旧库迁移、全量与无变动增量刷新、单模组更新和列表字段。远端补全 8 项、单模组索引 1 项测试通过；`npm run build`、`npm run check:python` 和 `git diff --check` 通过。使用开发期实际云端库只读抽取 GUID、在内存本地库验证公开命中成功，本次全远端 GUID 集合比对约 18ms（仅该次测量，不作为性能保证）。已有 `test_mod_database*.py` 共 88 项中 7 项 Unity3D 测试仍失败；禁用本次新增比对函数后重跑仍是同样 7 项，期望旧的资源状态或错误文案，与工作区原有的不可读 Unity3D 判定改动有关；本次不改该判定。
+- **适用边界**：以应用已有的云端索引快照为准，不新增联网爬取、上传、下载或云端库刷新；“私有”表示当前有效云端索引未收录，不是对授权或发布范围的判断。
 
 ### Unity3D 压缩方式检测
 
@@ -106,7 +144,7 @@ updated_at          最近更新时间
 
 **根因**：UnityFS 头部 flags 的低六位只描述块目录信息的压缩方式；实际资源数据块在解压后的 block-info 中各自有 flags。原扫描路径只读取 CSV 引用和 ZIP 目录，没有解析这些字段。
 
-**解决方案**：每次实际准备一个 zipmod 进行建库时，先解析 CSV 中真正被物品引用的 `.unity3d`，读取头部和压缩后的 block-info，不加载 UnityPy 资产对象。以实际数据块 flags 的低六位为准：`0` 记为 `none`，`1` 记为 `lzma`，`2`/`3`（LZ4/LZ4HC）记为 `lz4`，`4–63` 记为 `other`，缺失标准头或读取失败记为 `unknown`。因此目录信息使用 LZ4 而资源数据未压缩的包会记录为 `none`，LZMA 也不会归入其它压缩。明细写入 `zipmod_unity3d_dependencies`，每个依赖单独保存压缩类型和读取状态：成功识别并读取的包为 `readable`，文件存在但损坏、受保护或无法识别的包为 `unreadable`，找不到文件的包为 `missing`；三种状态分别展示为“可读”“不可读”“缺失”。旧的 `zipmods` 汇总字段只作为兼容数据，多种类型时不再写入统一压缩值。
+**解决方案**：每次实际准备一个 zipmod 进行建库时，先解析 CSV 中真正被物品引用的 `.unity3d`，读取头部和压缩后的 block-info，不加载 UnityPy 资产对象。以实际数据块 flags 的低六位为准：`0` 记为 `none`，`1` 记为 `lzma`，`2`/`3`（LZ4/LZ4HC）记为 `lz4`，`4–63` 记为 `other`，缺失标准头或读取失败记为 `unknown`。因此目录信息使用 LZ4 而资源数据未压缩的包会记录为 `none`，LZMA 也不会归入其它压缩。明细写入 `zipmod_unity3d_dependencies`，每个依赖单独保存压缩类型和读取状态：成功识别并读取的包为 `readable`，文件存在但损坏、受保护或无法识别的包为 `unreadable`，找不到文件的包为 `missing`；三种状态分别展示为“可读”“不可读”“缺失”。只要任一 CSV 实际引用的 Unity3D 依赖为 `unreadable`，对应物品的 `unity3d_status` 就是 `error`，所属 zipmod 的 `unity3d_status` 也就是 `error`，错误信息统一以“Unity3D 读取异常，请修复”开头；缺失缩略图缓存本身仍是 `thumbnail` 异常。旧的 `zipmods` 汇总字段只作为兼容数据，多种类型时不再写入统一压缩值。
 
 **验证结果**：后端测试覆盖 UnityFS flags 的无压缩、LZ4 和其它压缩分类；Python 源码编译检查通过。模组详情“物品”页签通过 `/mods/zipmods/:id/unity3d-dependencies` 显示每个依赖的文件名、压缩类型和可读状态，接口不返回用于展示的路径。
 
@@ -338,7 +376,7 @@ unique(zipmod_guid, kind, csv_path, item_id)
 
 缩略图缓存是 `mod_items` 的派生字段，不单独建立缩略图数据库。构建数据库时根据 `thumb_ab` 和 `thumb_tex` 提取缩略图，缓存到运行时缩略图目录，并把缓存地址写入 `thumbnail_cache_path`。如果提取失败，不应阻断 `mod_items` 入库，而是写入 `thumbnail_status` 和 `thumbnail_error`。
 
-Studio 物品不显示缩略图：建库时不读取 `abdata/studio_thumbnails/`、不解析 Unity3D 贴图，也不生成缓存；其字段固定为 `thumbnail_status = not_applicable`、空缓存路径和空缩略图 URL。它们不计入缩略图异常、告警或修复任务。
+Studio 物品建库时读取自身包中 QAB 命名的 PNG，成功后写入 `thumbnail_status = ready` 和 `thumbnails/studio/` 缓存路径，列表返回普通缩略图 URL。单物品详情“工具 → 补全工作室缩略图”使用当前 3D 预览截图，写回工作室 PNG 而不修改 CSV，并更新目标行；总览全库补全按钮已移除。没有可用图片仍为 `not_applicable` 和占位图，不计入缩略图异常或告警；不从 Unity3D 材质猜测预览图，详见[工作室缩略图](standard_mod_structure_record.md#单物品使用-3d-预览截图2026-11-17)。
 
 可建立索引：
 
@@ -536,6 +574,18 @@ POST /mods/items/<id>/delete
 
 未压缩 Unity3D 诊断项使用特殊路径 `__unity3d_uncompressed__` 调用同一个修复接口。后端会校验该模组满足未压缩警告阈值，只处理 `zipmod_unity3d_dependencies` 中可读且实际存在于当前归档的 `compression = 'none'` 成员；每个 UnityFS format 6 成员会用 LZMA 重新构建后原子替换，随后重扫模组并更新 SQLite 依赖压缩统计。无法处理的成员进入 `skipped`，全部无法处理时不会改写归档。
 
+2026-10-20 起，单项/批量重压缩共用的编码器默认使用固定 **128 KiB 字典**，覆盖 128 KiB payload 块和独立 block info 流；继续使用 NORMAL/BT4/123。字典大小按 Unity LZMA properties 写入每个流，既有大字典文件仍按自身头部解码；不改索引字段、迁移或接口，也不会主动重压缩已压缩资源。背景和隔离对照见[批量重压缩实测](bulk_unity3d_repack_benchmark.md)。
+
+### 重压缩持久恢复记录（2026-10-20）
+
+`init_db` 幂等创建 `unity3d_repack_recovery`，以 `zipmod_id` 为主键并外键关联 `zipmods(id) ON DELETE CASCADE`。字段为 `file_path`、`source_sha256`、`output_sha256`、`details_json`、`created_at`；JSON 保存已压成员、成员错误和压缩前后大小。它是文件写回与 SQLite 之间的恢复意图，不是可丢弃索引缓存。
+
+临时 ZIP 的成员数量/名称、CRC、目标 UnityFS payload 和目录通过验证且源文件指纹不变后，先提交恢复记录，再原子替换归档。索引重扫需保持物品数和可接受的扫描状态；索引写入与删除恢复记录在同一 SQLite 事务中提交，失败回滚索引并保留意图。
+
+单项修复和批量修复使用同一进程内锁及同一恢复逻辑。再次提交同一模组时，先于警告阈值判断检查恢复记录：输出 SHA-256 命中只重扫索引，原始 SHA-256 命中清除未执行替换的意图并重试，路径或指纹不符则拒绝修改并保留记录。旧版本没有恢复记录但索引仍标未压缩时，也会检测归档实际压缩方式，避免重复压缩已处理成员。当前无启动自动恢复或其它模组写回流程的全局互斥；记录不会保留完整旧包，也不承诺断电时的文件系统持久化。
+
+任务按包隔离预期错误，单包部分成员未处理返回 `partial` 和 `member_skipped`，不伪装完整成功。详细结果契约见[前后端接口](../backend-interface.md)，故障回归与真实副本验证见[批量重压缩实测](bulk_unity3d_repack_benchmark.md)。
+
 当前实现还提供：
 
 ```text
@@ -572,6 +622,7 @@ apps/backend/star_manager/
 |   |-- mod_database_core.py
 |   |-- mod_database_queries.py
 |   |-- plugin_library.py
+|   |-- remote_mod_index.py
 |   |-- remote_mod_completion.py
 |   |-- sims4_workbench.py
 |   |-- trash.py
@@ -597,6 +648,7 @@ apps/backend/star_manager/
 - `sims4_workbench.py`：调度 Sims 4 Package 的 LOD0 FBX/PNG 导出和可选 Blender T-Pose 固化。
 - `mod_workflow.py`：执行人物卡依赖搜索、模组提取和整理任务。
 - `remote_mod_completion.py`：查询远程索引、并发下载候选 zipmod、校验后原子安装并触发单文件索引。
+- `remote_mod_index.py`：共享只读云端索引连接和 GUID 标准化，建库后刷新本地模组公开性，云端索引故障时保留旧值。
 - `trash.py`：管理人物卡和模组的 runtime/trash 清单、恢复和永久删除。
 - `bridge.py`：管理异步任务状态，把 HTTP `POST /tasks` 映射到业务服务。
 
@@ -635,9 +687,9 @@ Status meanings:
 - `in_mod`: the required `MainAB` resource can be found inside the current zipmod under `abdata/`; an absent `TexAB` is tolerated, and a `MainAB` or `TexAB` found in the game's shared `abdata/chara/00` through `abdata/chara/60` directories does not change this status. Direct resource-image fallbacks inside the zipmod remain supported.
 - `not_in_mod`: the resource is absent from the current zipmod. `unity3d_source = game_abdata` means it is found in the selected game's `abdata/` outside the shared `chara/00`–`60` range and remains eligible for “补入 Unity3D”; `unity3d_source = other_zipmod` means another zipmod provides it and the provider is shown in diagnostics. The diagnostic repair action counts provider CSV references: `copy_from_other_zipmod` preserves a provider file still used by provider items, while `move_from_other_zipmod` removes an unreferenced provider file after transferring it.
 - `missing`: a required `MainAB` resource cannot be found in either the zipmod or the selected game directory's `abdata/`. A missing `TexAB` alone does not produce this status.
-- `error`: the item main resource exists but is not a usable Unity resource. The current implemented trigger is thumbnail extraction proving that the same `.unity3d` path is both `ThumbAB` and `MainAB`, and UnityPy cannot load usable resources from that file.
+- `error`: any CSV-referenced `MainAB`, `TexAB`, or `ThumbAB` exists but is not readable as a Unity3D bundle (`zipmod_unity3d_dependencies.read_status = unreadable`). The error message starts with `Unity3D 读取异常，请修复` and applies even when the unreadable path is thumbnail-only.
 
-The resource check runs in three stages: current zipmod, selected game directory, then the indexed contents of other zipmods. `MainAB` is required. A missing `TexAB` is treated as an optional compatibility reference and does not set `unity3d_status = missing/error`. If an external `MainAB` or `TexAB` is under `abdata/chara/00` through `abdata/chara/60`, it is treated as a shared game resource and does not create a diagnostic. Otherwise, a game-directory hit and an other-zipmod hit both use `unity3d_status = not_in_mod`, with `unity3d_source` distinguishing the source. A missing or unreadable `ThumbAB` that is not also the `MainAB` path is a thumbnail issue only and must not set `unity3d_status = missing/error`.
+The resource check runs in three stages: current zipmod, selected game directory, then the indexed contents of other zipmods. `MainAB` is required. A missing `TexAB` is treated as an optional compatibility reference and does not set `unity3d_status = missing/error`. If an external `MainAB` or `TexAB` is under `abdata/chara/00` through `abdata/chara/60`, it is treated as a shared game resource and does not create a diagnostic. Otherwise, a game-directory hit and an other-zipmod hit both use `unity3d_status = not_in_mod`, with `unity3d_source` distinguishing the source. Every present CSV-referenced Unity3D is checked for readability; an unreadable `MainAB`, `TexAB`, or `ThumbAB` sets `unity3d_status = error`. Missing thumbnail-only resources remain thumbnail issues.
 
 ### Item display status
 
@@ -647,7 +699,7 @@ The renderer maps each item row to one of these display states:
 - `thumb`: the item is parsed and its main Unity3D resource is not missing/error, but `thumbnail_status` is empty or not `ready` / `ok`.
 - `ready`: the item is parsed, its main Unity3D resource is usable, and `thumbnail_status` is `ready` / `ok`.
 
-This means a missing `ThumbAB` bundle, missing `ThumbTex` asset, or unreadable thumbnail-only Unity3D bundle marks the item as `thumb`. It marks the item as `error` only when that bad thumbnail Unity3D path is also the item's `MainAB` path.
+This means a missing `ThumbAB` bundle or missing `ThumbTex` asset can mark the item as `thumb`; an existing but unreadable Unity3D dependency always marks the item as `error`, including a thumbnail-only `ThumbAB`.
 
 ### Zipmod-level Unity3D summary
 
@@ -660,12 +712,12 @@ zipmods.unity3d_in_mod_count    number of item rows whose unity3d_status is in_m
 zipmods.unity3d_in_game_count   number of external game-directory resources that require attention
 zipmods.unity3d_other_mod_count number of item rows provided by other zipmods
 zipmods.unity3d_missing_count   number of item rows whose unity3d_status is missing
-zipmods.unity3d_error           first missing-resource diagnostics, joined for display
+zipmods.unity3d_error           first Unity3D missing/error diagnostics, joined for display
 ```
 
 Summary priority is `error` > `missing` > `not_in_mod` > `in_mod` > empty. An external game-directory resource increments `unity3d_in_game_count`, and a resource supplied by another zipmod increments `unity3d_other_mod_count`; both sources are counted as zipmod warnings.
 
-`unity3d_missing_count` counts item rows with a missing required `MainAB` resource. It does not count missing `TexAB` references or missing thumbnail-only `ThumbAB` resources; thumbnail problems are represented by thumbnail issue counts.
+`unity3d_missing_count` counts item rows with a missing required `MainAB` resource. It does not count missing `TexAB` references or missing thumbnail-only `ThumbAB` resources; thumbnail problems are represented by thumbnail issue counts. Present but unreadable dependencies are counted through the `error` summary status.
 
 ### TexAB dependency compatibility
 
@@ -677,7 +729,7 @@ Summary priority is `error` > `missing` > `not_in_mod` > `in_mod` > empty. An ex
 
 **验证结果**：回归测试覆盖 `TexAB` 字段解析、缺失 `TexAB` 不产生错误、公共 `chara/60` 路径豁免、公共目录由其它 zipmod 提供时仍按正常处理、公共目录外游戏资源的 `not_in_mod/game_abdata` 状态，以及其它 zipmod 提供资源的 `not_in_mod/other_zipmod` 状态和提供者展示。
 
-**适用边界**：当前只把字段值以 `.unity3d` 结尾的 `TexAB` 作为外部贴图引用；缺失 `TexAB` 不作为错误，公共目录范围仅按 `chara/00`–`chara/60` 的目录名识别，且该范围对 `MainAB` 和 `TexAB` 均适用。`ThumbAB` 仍属于缩略图依赖，只有与 `MainAB` 共用且主资源不可读时才升级为主 Unity3D 错误。扫描仍按 CSV 引用定位，不会把 mod 内未被引用的孤立 `.unity3d` 自动计入。
+**适用边界**：当前只把字段值以 `.unity3d` 结尾的 `TexAB` 作为外部贴图引用；缺失 `TexAB` 不作为错误，公共目录范围仅按 `chara/00`–`chara/60` 的目录名识别，且该范围对 `MainAB` 和 `TexAB` 均适用。`ThumbAB` 仍按缩略图字段解析，但只要其 Unity3D 文件存在且不可读，也会升级为 Unity3D 错误。扫描仍按 CSV 引用定位，不会把 mod 内未被引用的孤立 `.unity3d` 自动计入。
 
 ### Studio 物品不计入模组缩略图缺失（2026-09-17）
 
@@ -688,6 +740,8 @@ Summary priority is `error` > `missing` > `not_in_mod` > `in_mod` > empty. An ex
 - 适用边界：只影响模组级缩略图问题统计与筛选。真实缺少缩略图的服装/头发等物品仍会标记警告。
 
 ### Zipmod display and filter status
+
+作者是否缺失以去除首尾空白后的数据库原始值为准。`/mods/zipmods` 返回 `author_missing`，前端不得根据显示兜底文字判断缺失；实际填写的 `未知作者`、`位置作者` 等非空值不触发作者警告。
 
 The renderer maps each zipmod row to a display state:
 
@@ -702,6 +756,6 @@ Backend zipmod list filters use similar but not identical query groups:
 - `status=normal`: `scan_status = ok`, author is present, no duplicate GUID, no thumbnail issue items, no missing/error Unity3D, and no `in_game`/`not_in_mod` Unity3D references.
 - `status=abnormal`: any non-`ok` scan status, empty author, missing/error Unity3D, any Unity3D resource outside the current zipmod, duplicate GUID, or thumbnail issue item.
 - `status=warning`: empty author, any Unity3D resource outside the current zipmod, an uncompressed Unity3D dependency in a mod whose average item size is greater than 10 MiB, duplicate GUID, or thumbnail issue item. A zero-item mod does not participate in this average-size check.
-- Thumbnail issue filters and `thumbnail_issue_count` ignore Studio items, because they do not use thumbnails.
+- Thumbnail issue filters and `thumbnail_issue_count` ignore Studio items: their optional PNG previews do not define resource completeness.
 - `status=error`: `scan_status = missing_manifest`, `unity3d_status = missing/error`, or `unity3d_missing_count > 0`.
 - `status=read_error`: the zipmod scan cannot read a manifest GUID, including missing `manifest.xml`, invalid manifest XML, missing/empty `<guid>`, or unreadable/bad zip files. This replaces the older separate `missing_manifest` and `read_error` filter entries in the UI.

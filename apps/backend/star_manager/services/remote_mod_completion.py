@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 import re
 import sqlite3
-from threading import Lock
+from threading import Lock, RLock
 from time import monotonic
 import urllib.error
 import urllib.parse
@@ -34,10 +34,13 @@ from star_manager.services.mod_database_core import (
     utc_now,
 )
 from star_manager.services.mod_database_assets import read_manifest
-from star_manager.core.runtime_paths import runtime_root
+from star_manager.services.remote_mod_index import (
+    DEFAULT_REMOTE_INDEX_PATH,
+    _remote_index_connection,
+    normalize_guid,
+)
 
 
-DEFAULT_REMOTE_INDEX_PATH = runtime_root() / "remote" / "remote_zipmod_index.sqlite"
 DEFAULT_REMOTE_INSTALL_DIRNAME = "Remote"
 REMOTE_INDEX_SOURCE = "https://sideload.betterrepack.com/download/AISHS2/"
 MAX_SELECTED_CANDIDATES = 100
@@ -48,19 +51,6 @@ USER_AGENT = "Star-Manager-card-mod-completion/1.0"
 
 class RemoteDownloadCancelled(RuntimeError):
     """Raised when the user cancels a remote mod download task."""
-
-
-def normalize_guid(value: object) -> str:
-    return str(value or "").strip().casefold()
-
-
-def _remote_index_connection(index_path: Path) -> sqlite3.Connection:
-    resolved = index_path.resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Remote mod index not found: {resolved}")
-    connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
-    connection.row_factory = sqlite3.Row
-    return connection
 
 
 def _candidate_payload(row: sqlite3.Row) -> dict:
@@ -565,10 +555,11 @@ def download_card_missing_mods(
     completed_by_id: dict[int, dict] = {}
     failures_by_id: dict[int, dict] = {}
     total = max(len(candidates), 1)
-    progress_lock = Lock()
+    progress_lock = RLock()
     target_lock = Lock()
     candidate_state = {
         int(candidate["remote_id"]): {
+            "phase": "download",
             "done": 0,
             "expected": max(int(candidate.get("file_size") or 0), 1),
             "download_progress": 0.0,
@@ -613,6 +604,18 @@ def download_card_missing_mods(
                 "current_file": current_file,
                 "completed_files": completed_files,
                 "total_files": total_files,
+                "file_progress": {
+                    candidate["guid_norm"]: {
+                        "remote_id": int(candidate["remote_id"]),
+                        "phase": candidate_state[int(candidate["remote_id"])]["phase"],
+                        "download_progress": round(candidate_state[int(candidate["remote_id"])]["download_progress"], 1),
+                        "install_progress": round(candidate_state[int(candidate["remote_id"])]["install_progress"], 1),
+                        "downloaded_bytes": candidate_state[int(candidate["remote_id"])]["done"],
+                        "total_bytes": candidate_state[int(candidate["remote_id"])]["expected"],
+                        "current_file": candidate["file_name"],
+                    }
+                    for candidate in candidates
+                },
             }
             try:
                 progress_callback(round(value, 1), message, details)
@@ -623,7 +626,7 @@ def download_card_missing_mods(
                     raise error
 
     def download_phase_progress() -> float:
-        return sum(item["download_progress"] for item in candidate_state.values()) / total
+        return sum(100.0 if item["phase"] == "failed" else item["download_progress"] for item in candidate_state.values()) / total
 
     def install_phase_progress(installed_count: int, current_progress: float = 0.0) -> float:
         install_total = max(len(candidates), 1)
@@ -632,18 +635,19 @@ def download_card_missing_mods(
     def report_download(candidate: dict, done: int, expected: int) -> None:
         if control_callback:
             control_callback()
-        state = candidate_state[int(candidate["remote_id"])]
-        state["done"] = max(int(done or 0), 0)
-        if expected:
-            state["expected"] = max(int(expected), 1)
-        state["download_progress"] = min(100.0, state["done"] / state["expected"] * 100.0)
-        emit_progress(
-            download_phase_progress() * 0.5,
-            f"Downloading {candidate['file_name']}",
-            phase="download",
-            phase_progress=download_phase_progress(),
-            current_file=candidate["file_name"],
-        )
+        with progress_lock:
+            state = candidate_state[int(candidate["remote_id"])]
+            state["done"] = max(int(done or 0), 0)
+            if expected:
+                state["expected"] = max(int(expected), 1)
+            state["download_progress"] = min(100.0, state["done"] / state["expected"] * 100.0)
+            emit_progress(
+                download_phase_progress() * 0.5,
+                f"Downloading {candidate['file_name']}",
+                phase="download",
+                phase_progress=download_phase_progress(),
+                current_file=candidate["file_name"],
+            )
 
     def download_one(candidate: dict) -> dict:
         return _download_candidate(
@@ -668,9 +672,11 @@ def download_card_missing_mods(
             remote_id = int(candidate["remote_id"])
             try:
                 result = future.result()
-                state = candidate_state[remote_id]
-                state["done"] = max(int(result.get("downloaded_size") or 0), state["done"])
-                state["download_progress"] = 100.0
+                with progress_lock:
+                    state = candidate_state[remote_id]
+                    state["done"] = max(int(result.get("downloaded_size") or 0), state["done"])
+                    state["download_progress"] = 100.0
+                    state["phase"] = "downloaded"
                 downloaded_by_id[remote_id] = result
                 emit_progress(
                     download_phase_progress() * 0.5,
@@ -683,7 +689,8 @@ def download_card_missing_mods(
             except RemoteDownloadCancelled:
                 raise
             except Exception as error:
-                candidate_state[remote_id]["download_progress"] = 100.0
+                with progress_lock:
+                    candidate_state[remote_id]["phase"] = "failed"
                 failures_by_id[remote_id] = {
                     "remote_id": remote_id,
                     "guid": candidate["guid"],
@@ -719,7 +726,17 @@ def download_card_missing_mods(
         if result is None:
             continue
         state = candidate_state[remote_id]
+        state["phase"] = "install"
         target = Path(result["target_path"])
+        emit_progress(
+            50 + install_phase_progress(processed_install_count) * 0.5,
+            f"Installing {candidate['file_name']}",
+            phase="install",
+            phase_progress=install_phase_progress(processed_install_count),
+            current_file=candidate["file_name"],
+            completed_files=installed_count,
+            total_files=install_total,
+        )
 
         def report_index(value: int, message: str, state=state, candidate=candidate) -> None:
             if control_callback:
@@ -727,10 +744,10 @@ def download_card_missing_mods(
             current_progress = min(max(int(value or 0), 0), 100)
             state["install_progress"] = current_progress
             emit_progress(
-                50 + install_phase_progress(installed_count, current_progress) * 0.5,
+                50 + install_phase_progress(processed_install_count, current_progress) * 0.5,
                 message,
                 phase="install",
-                phase_progress=install_phase_progress(installed_count, current_progress),
+                phase_progress=install_phase_progress(processed_install_count, current_progress),
                 current_file=candidate["file_name"],
                 completed_files=installed_count,
                 total_files=install_total,
@@ -745,12 +762,13 @@ def download_card_missing_mods(
                 report_index,
             )
             state["install_progress"] = 100.0
+            state["phase"] = "completed"
             installed_count += 1
             completed_by_id[remote_id] = result
         except RemoteDownloadCancelled:
             raise
         except Exception as error:
-            state["install_progress"] = 100.0
+            state["phase"] = "failed"
             failures_by_id[remote_id] = {
                 "remote_id": remote_id,
                 "guid": candidate["guid"],

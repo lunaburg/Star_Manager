@@ -4,14 +4,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Iterable
 
 from star_manager.core.card_parser import (
-    extract_auto_resolver_records_from_card,
-    extract_character_profile_from_card,
+    UNCENSOR_CATEGORY_PREFIX,
+    extract_character_dependency_records,
+    extract_character_profile_from_card_data,
     extract_png_extra_data,
     read_card_header,
     read_card_marker,
@@ -21,11 +22,12 @@ from star_manager.services.card_library import (
     DEFAULT_CARD_PREVIEW_DIR,
     IGNORED_ROOT_CARD_DIRS,
     get_card_root,
-    normalize_card_preview,
     normalize_relative,
     validate_card_root,
 )
 from star_manager.services.mod_database_core import (
+    CARD_DEPENDENCY_PARSER_VERSION,
+    CARD_DEPENDENCY_PARSER_VERSION_KEY,
     DEFAULT_DB_PATH,
     init_db,
     get_database_metadata,
@@ -33,6 +35,7 @@ from star_manager.services.mod_database_core import (
     timestamp_to_utc,
     utc_now,
 )
+from star_manager.services.uncensor_dependencies import load_uncensor_providers
 
 
 _CACHE_UNSET = object()
@@ -118,6 +121,7 @@ def build_card_database(
     affected_mod_guids: Iterable[str] | None = None,
     worker_count: int | str | None = None,
     known_card_changes: dict[str, object] | None = None,
+    target_card_paths: Iterable[Path] | None = None,
 ) -> dict[str, object]:
     def report(value: int, message: str) -> None:
         if progress_callback is not None:
@@ -129,10 +133,11 @@ def build_card_database(
         raise ValueError(error or "Invalid character-card directory.")
 
     db_path = db_path.resolve()
-    preview_dir = preview_dir.resolve()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    preview_dir.mkdir(parents=True, exist_ok=True)
     force_full = str(mode or "incremental").lower() == "full"
+    targeted = target_card_paths is not None
+    if targeted and (force_full or affected_mod_guids is None):
+        raise ValueError("Targeted card indexing requires incremental mode and explicit affected GUIDs")
     affected_mod_guids_list = (
         list(affected_mod_guids) if affected_mod_guids is not None else None
     )
@@ -152,9 +157,11 @@ def build_card_database(
         and delta_manifest is not None
     )
 
-    report(5, "Scanning UserData/chara/**/*.png")
+    report(5, "Updating imported and affected character cards" if targeted else "Scanning UserData/chara/**/*.png")
     scan_started_at = perf_counter()
-    if known_card_unchanged:
+    if targeted:
+        card_paths = [Path(path).resolve() for path in target_card_paths]
+    elif known_card_unchanged:
         card_paths = []
     elif can_use_delta_manifest:
         card_paths = resolve_card_change_paths(root, delta_manifest, "added_paths")
@@ -192,18 +199,49 @@ def build_card_database(
     try:
         init_db(conn)
         cached_cards = load_cached_card_records(conn)
+        if not targeted and cached_cards and get_database_metadata(
+            conn, CARD_DEPENDENCY_PARSER_VERSION_KEY
+        ) != CARD_DEPENDENCY_PARSER_VERSION:
+            force_full = True
+            if known_card_unchanged or can_use_delta_manifest:
+                scan_started_at = perf_counter()
+                card_paths = list(iter_card_pngs(root))
+                total = max(len(card_paths), 1)
+                stats["card_files"] = len(card_paths)
+                stats["timings"]["card_scan_ms"] = round((perf_counter() - scan_started_at) * 1000, 2)
+            known_card_unchanged = can_use_delta_manifest = False
         tag_cache_key = str(root.resolve())
         refresh_tag_cache = force_full or get_database_metadata(
             conn, "character_card_tags_cache_root"
         ) != tag_cache_key
         affected_card_ids = find_affected_card_ids(conn, affected_mod_guids_list)
-        if can_use_delta_manifest and refresh_tag_cache:
+        if targeted:
+            card_paths.extend(
+                Path(path) for path, row in cached_cards.items()
+                if int(row["id"]) in affected_card_ids
+            )
+            scoped_paths: dict[str, Path] = {}
+            for path in card_paths:
+                path = path.resolve()
+                relative = path.relative_to(root.resolve())
+                if relative.parts and relative.parts[0].casefold() in IGNORED_ROOT_CARD_DIRS:
+                    continue
+                scoped_paths[str(path)] = path
+            missing_target_paths = [str(path) for path in scoped_paths.values() if not path.is_file()]
+            card_paths = sorted(
+                (path for path in scoped_paths.values() if path.is_file()),
+                key=lambda path: normalize_relative(path, root).casefold(),
+            )
+            total = max(len(card_paths), 1)
+            stats["card_files"] = len(card_paths)
+            stats["targeted"] = True
+        if not targeted and can_use_delta_manifest and refresh_tag_cache:
             scan_started_at = perf_counter()
             card_paths = list(iter_card_pngs(root))
             scan_duration_ms = round((perf_counter() - scan_started_at) * 1000, 2)
             can_use_delta_manifest = False
             stats["card_files"] = len(card_paths)
-        if known_card_unchanged and not refresh_tag_cache and not affected_card_ids:
+        if not targeted and known_card_unchanged and not refresh_tag_cache and not affected_card_ids:
             stats["card_files"] = len(cached_cards)
             stats["cards"] = len(cached_cards)
             stats["reused_cards"] = len(cached_cards)
@@ -220,8 +258,22 @@ def build_card_database(
             )
             report(100, "Character card database unchanged; reused cached records")
             return stats
+        if targeted and not card_paths and not missing_target_paths:
+            stats["timings"]["card_database_total_ms"] = round(
+                (perf_counter() - build_started_at) * 1000, 2
+            )
+            report(100, "No character cards affected by this import")
+            return stats
         resolver = DependencyResolver.load(conn)
-        cached_dependencies = load_cached_card_dependencies_by_card(conn)
+        cached_dependencies = (
+            {
+                int(cached_cards[str(path)]["id"]): load_cached_card_dependencies(
+                    conn, int(cached_cards[str(path)]["id"])
+                )
+                for path in card_paths if str(path) in cached_cards
+            }
+            if targeted else load_cached_card_dependencies_by_card(conn)
+        )
 
         def prepare(card_path: Path) -> dict:
             cache_key = str(card_path.resolve())
@@ -295,7 +347,9 @@ def build_card_database(
                         f"Indexed {index}/{total} character cards",
                     )
 
-            if can_use_delta_manifest and delta_manifest is not None:
+            if targeted:
+                stats["stale_cards"] = mark_stale_card_paths(conn, missing_target_paths, now)
+            elif can_use_delta_manifest and delta_manifest is not None:
                 cached_paths_by_key = {
                     str(path).casefold(): str(path)
                     for path in cached_cards
@@ -320,7 +374,9 @@ def build_card_database(
             else:
                 stats["stale_cards"] = mark_stale_cards(conn, seen_paths, now)
             set_database_metadata(conn, "last_card_built_at", now)
-            set_database_metadata(conn, "character_card_tags_cache_root", tag_cache_key)
+            if not targeted:
+                set_database_metadata(conn, "character_card_tags_cache_root", tag_cache_key)
+                set_database_metadata(conn, CARD_DEPENDENCY_PARSER_VERSION_KEY, CARD_DEPENDENCY_PARSER_VERSION)
         stats["timings"]["card_database_write_ms"] = round(
             (perf_counter() - database_write_started_at) * 1000,
             2,
@@ -371,7 +427,6 @@ def prepare_card_record(
     rating = 0
     metadata_file_size = stat.st_size
     metadata_modified_ns = stat.st_mtime_ns
-    preview_cache_path = ""
     dependency_count = 0
     missing_count = 0
     parse_status = "ok"
@@ -426,7 +481,7 @@ def prepare_card_record(
             "rating": rating,
             "metadata_file_size": metadata_file_size,
             "metadata_modified_ns": metadata_modified_ns,
-            "preview_cache_path": str(cached["preview_cache_path"] or ""),
+            "preview_cache_path": "",
             "modified_at": modified_at,
             "parse_status": str(cached["parse_status"] or "ok"),
             "dependency_count": dependency_count,
@@ -445,20 +500,18 @@ def prepare_card_record(
         else:
             header = read_card_header(card_data)
             card_uid = str(header.get("card_id") or "")
-            profile = extract_character_profile_from_card(str(card_path))
+            profile = extract_character_profile_from_card_data(card_data)
             chara_name = str(profile.get("fullname") or "").strip() or card_path.stem
             metadata = read_card_metadata(card_path)
             tags_json = json.dumps(metadata["tags"], ensure_ascii=False)
             favorite = bool(metadata["favorite"])
             rating = int(metadata["rating"])
-            records = extract_auto_resolver_records_from_card(str(card_path))
+            records = extract_character_dependency_records(card_data)
             dependencies = resolve_dependency_records(None, records, resolver)
             dependency_count = len(dependencies)
             missing_count = sum(
                 1 for item in dependencies if item["resolve_status"] != "resolved"
             )
-            preview = normalize_card_preview(card_path, preview_dir)
-            preview_cache_path = str(preview) if preview != card_path else ""
     except Exception:
         parse_status = "parse_error"
 
@@ -473,7 +526,7 @@ def prepare_card_record(
         "rating": rating,
         "metadata_file_size": metadata_file_size,
         "metadata_modified_ns": metadata_modified_ns,
-        "preview_cache_path": preview_cache_path,
+        "preview_cache_path": "",
         "modified_at": modified_at,
         "parse_status": parse_status,
         "dependency_count": dependency_count,
@@ -505,9 +558,10 @@ def find_affected_card_ids(
     return {
         int(row["card_id"])
         for row in conn.execute(
-            "SELECT card_id, mod_id FROM character_card_dependencies"
+            "SELECT card_id, mod_id, category_no FROM character_card_dependencies"
         )
         if normalize_dependency_guid(row["mod_id"]) in affected
+        or row["category_no"].startswith(UNCENSOR_CATEGORY_PREFIX)
     }
 
 
@@ -606,6 +660,7 @@ class DependencyResolver:
     zipmod_ids: dict[str, int]
     items_by_kind: dict[tuple[str, str, str], int]
     items_by_id: dict[tuple[str, str], int]
+    uncensor_providers: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, conn: sqlite3.Connection) -> "DependencyResolver":
@@ -635,7 +690,14 @@ class DependencyResolver:
                 item_id = int(row["id"])
                 items_by_kind.setdefault((guid, kind, item_key), item_id)
                 items_by_id.setdefault((guid, item_key), item_id)
-        return cls(zipmod_ids, items_by_kind, items_by_id)
+        return cls(zipmod_ids, items_by_kind, items_by_id, load_uncensor_providers(conn))
+
+    def resolve_uncensor(self, category_no: str, resource_guid: str) -> tuple[str, int | None, str]:
+        role = category_no.removeprefix(UNCENSOR_CATEGORY_PREFIX)
+        provider, _ = self.uncensor_providers.get((role, resource_guid.casefold()), (None, ""))
+        if provider is None:
+            return resource_guid, None, "missing_zipmod"
+        return provider["guid"], provider["id"], "resolved"
 
     def resolve(
         self,
@@ -687,9 +749,13 @@ def resolve_cached_dependencies(
         category_no = dependency["category_no"]
         slot = dependency["slot"]
         local_slot = dependency["local_slot"]
-        zipmod_id, mod_item_id, resolve_status = resolver.resolve(
-            mod_id, category_no, slot, local_slot
-        )
+        if category_no.startswith(UNCENSOR_CATEGORY_PREFIX):
+            mod_id, zipmod_id, resolve_status = resolver.resolve_uncensor(category_no, slot)
+            mod_item_id = None
+        else:
+            zipmod_id, mod_item_id, resolve_status = resolver.resolve(
+                mod_id, category_no, slot, local_slot
+            )
         resolved.append(
             {
                 "mod_id": mod_id,
@@ -764,14 +830,16 @@ def resolve_dependency_records(
     records: list[dict],
     resolver: DependencyResolver | None = None,
 ) -> list[dict[str, str | int | None]]:
-    resolver = resolver or DependencyResolver.load(conn)
-    dependencies: list[dict[str, str | int | None]] = []
+    dependencies: list[dict[str, str]] = []
     seen: set[tuple[str, str, str, str]] = set()
     for record in records:
         mod_id = record_value_to_str(record.get("ModID"))
         category_no = record_value_to_str(record.get("CategoryNo"))
         slot = record_value_to_str(record.get("Slot"))
         local_slot = record_value_to_str(record.get("LocalSlot"))
+        if record.get("DependencyType") == "uncensor":
+            category_no = UNCENSOR_CATEGORY_PREFIX + category_no
+            mod_id = slot
         if not mod_id:
             continue
         key = (mod_id, category_no, slot, local_slot)
@@ -779,22 +847,15 @@ def resolve_dependency_records(
             continue
         seen.add(key)
 
-        zipmod_id, mod_item_id, resolve_status = resolver.resolve(
-            mod_id, category_no, slot, local_slot
-        )
-
         dependencies.append(
             {
                 "mod_id": mod_id,
                 "category_no": category_no,
                 "slot": slot,
                 "local_slot": local_slot,
-                "zipmod_id": zipmod_id,
-                "mod_item_id": mod_item_id,
-                "resolve_status": resolve_status,
             }
         )
-    return dependencies
+    return resolve_cached_dependencies(conn, dependencies, resolver)
 
 
 def record_value_to_str(value: object) -> str:

@@ -1,5 +1,7 @@
 # Star_Manager 缓存与运行时文件登记
 
+Unity 6 应用内预览在 `<runtime>/model_previews/unity/<随机会话>/` 保存分块提取的只读资源副本和 request/report。支持并行启动的 Player 将 `Player.log` 写到同级的独立随机目录。关闭预览、切换物品或停用页面时释放已加载的资源并删除会话目录，取消的资源准备在结束后也会清理。可复用的 Player 空闲 30 秒后退出并删除日志目录。普通退出仍清理整个 `model_previews`，包括异常结束遗留的副本。详见 [Unity 6 首帧加载优化](unity6-native-preview.md#首帧加载优化2026-11-18)。
+
 本文登记当前 Electron/Vue/Python 应用产生或依赖的缓存、索引、临时文件和派生运行时文件。审计基线为 2026-08-03；描述以当前代码为准。修改缓存路径、缓存键、失效条件或清理行为时，必须同步维护本文。
 
 ## 1. 统一路径和分类
@@ -9,10 +11,15 @@
 | 运行方式 | 默认位置 |
 | --- | --- |
 | 开发运行 | `apps/backend/runtime/` |
-| Windows 打包运行 | `Star_Manager.exe` 同级的 `runtime/` |
+| Windows NSIS 安装版 | `Star_Manager.exe` 同级的 `runtime/`，更新/卸载保留；不自动迁移旧 AppData 数据 |
+| Windows 解压目录包 | `Star_Manager.exe` 同级的 `runtime/` |
 | 外部显式配置 | `STAR_MANAGER_RUNTIME_DIR` 指定的目录 |
 
 本文使用以下分类：
+
+2026-11-06 起，随包只读远端索引放在 `resources/runtime-seed/remote/`，启动时更新用户 runtime 的索引副本；本地库、成就、回收站与待处理队列不覆盖。旧数据导入使用 `.import-<时间戳>` staging 和 `runtime.backup-<时间戳>` 备份，二者都不能作为通用缓存自动删除；导入来源和重定位状态记录在 `legacy-runtime.json`。详见 [自动更新与数据导入](auto-updates.md)。
+
+安装目录旁既有 `runtime/` 同样必须保留：NSIS 安装、升级清理和普通卸载跳过该目录，不能对安装根目录递归删除。新安装器升级此前版本时也使用本次构建的保留逻辑；构建阶段清理发行输出不能复用到用户安装目录。实现及隔离 NSIS 验证见 [runtime 保留记录](auto-updates.md#安装目录旁-runtime-保留2026-11-06)。
 
 - **可重建缓存**：删除后可以从游戏目录、zipmod、人物卡或插件文件重新生成。
 - **索引兼缓存**：主要是派生索引，但同一存储文件还包含用户状态；不能直接当作纯缓存删除。
@@ -40,6 +47,10 @@
 
 `settings.json`、HS2 的 `UserData/setup.xml`、工作台工程目录和用户指定的导出目录属于持久化配置或明确的用户输出，不属于缓存；本文只在相关位置说明它们与缓存的边界。
 
+`%APPDATA%/star-manager/update-preferences.json` 保存 `ignoredVersions`，用于启动自动更新检查时跳过用户明确选择“不再提示此版本”的版本。它是持久化用户偏好，不属于缓存；独立于通用 `settings.json`，避免旧 renderer 设置快照覆盖忽略记录。保存时先写同目录 `<文件名>.<PID>.tmp` 再替换，正常完成清除临时文件；重启仍恢复忽略选择，后续新版本不受影响。不要随缓存批量清理。
+
+界面导入字体位于 `%APPDATA%/star-manager/fonts/<SHA-256>.<ttf|otf|woff|woff2>`，与规范 `settings.json` 同目录级别。它是用户明确导入的持久化字体副本，不属于可重建缓存；原字体文件移动/删除后仍依赖此副本。按内容去重，恢复默认或切换字体不自动清理旧副本。不要作为缓存批量删除；副本缺失/损坏时启动会回退默认字体并在设置页显示恢复提示。设置页仅提供默认系统字体 `Microsoft YaHei UI`，不再读取或缓存系统字体列表；选择默认字体或导入字体只更新待应用项，只有点击“应用字体”才加载并替换当前 `FontFaceSet` 字体以及保存选择，未执行 Windows 系统字体安装。
+
 ## 2. 应用运行时磁盘缓存和索引
 
 ### 2.1 `star_manager.sqlite`：主索引兼缓存数据库
@@ -51,12 +62,14 @@
 | 逻辑缓存/数据 | SQLite 内容 | 失效或刷新条件 |
 | --- | --- | --- |
 | zipmod/物品索引 | `zipmods`、`mod_items`、`duplicate_zipmods` | 增量建库比较 zipmod 路径、文件大小和修改时间；全量建库或受影响 GUID 处理时重新解析 |
+| Unity3D 提供者索引 | `unity3d_provider_archives`、`unity3d_providers` | 全库建库按文件签名更新；外部导入仅更新导入 GUID 范围及退役包，保留其他提供者；`idx_unity3d_provider_archives_guid` 加速范围查询，不新增磁盘缓存文件 |
 | 人物卡浏览索引 | `character_cards`、`character_card_dependencies` | 人物卡新增、移动、删除或大小/修改时间变化；全量建库；受影响模组 GUID 变化时重连依赖 |
 | 人物卡浏览字段缓存 | `character_cards.chara_name`、`tags_json`、`favorite`、`rating`、`metadata_file_size`、`metadata_modified_ns`、`preview_cache_path` | 文件签名变化时读取 PNG；收藏、评分、标签等单卡操作会同步索引 |
 | 人物卡标签目录缓存 | `database_metadata.character_card_tags_cache_root` + `character_cards.tags_json` | 游戏目录根路径变化、全量建库或标签写入后回填；`/library/cards/tags` 会复用有效缓存 |
-| 插件扫描缓存 | `bepinex_plugin_cache` | 以游戏目录为键，以 BepInEx DLL、`.dl_`（兼容读取历史 `.dll.disabled` 和临时 `.dll.dl_`）、配置和翻译文件的大小/修改时间指纹失效；`refresh=1` 强制重扫 |
+| 插件扫描缓存 | `bepinex_plugin_cache` + Python 进程内最近结果 | 以游戏目录为键，以 BepInEx DLL、`.dl_`（兼容读取历史 `.dll.disabled` 和临时 `.dll.dl_`）、配置和翻译文件的大小/修改时间，以及后端已加载的插件说明目录内容指纹失效；变化扫描只重新解析新增/变更 DLL，配置或翻译变化只刷新说明；`/plugins/status` 先检查插件目录修改时间，目录项未变时复用状态快照；`refresh=1` 强制重扫；进程内状态快照在后端退出时释放 |
 | 建库元数据 | `database_metadata` 中的构建时间、解析器版本和缓存根路径 | 每次对应建库或迁移更新 |
 | 本地成就状态 | `achievement_progress`、`achievement_events`、`achievement_preferences` | 由成就事件和设置操作更新；这是持久化用户状态，不是可无损删除的缓存 |
+| Unity3D 重压缩恢复意图 | `unity3d_repack_recovery` | 原子替换前持久化原/新归档 SHA-256、路径和逐成员结果；同一模组重试时核对指纹并恢复索引，索引提交成功时同事务移除；不是可重建缓存 |
 
 清理规则：
 
@@ -64,6 +77,7 @@
 - 如必须删除 SQLite，先退出应用并备份文件；重建会恢复资源索引，但会影响本地成就历史/进度，并会清除尚未重新建立的索引状态。
 - 收藏、评分和标签的主要内容会写回人物卡的 `KKEx`/Card metadata 数据块，SQLite 中的对应字段仍然是浏览缓存和查询索引；删除数据库后需要重新建库才能显示。
 - 不要在后端运行时直接删除或覆盖 SQLite，避免连接、迁移或任务写入失败。
+- 存在 `unity3d_repack_recovery` 时保留数据库和对应 zipmod；不要作为缓存清理该表。重压缩任务失败后可重新选中同一模组提交：磁盘等于新指纹则只重扫索引，等于旧指纹则重新执行压缩，不匹配时停止并保留记录供检查。当前不在启动时自动恢复；删除对应 `zipmods` 行会按外键级联移除恢复记录，整库删除也会失去恢复意图。
 
 相关实现：[`mod_database_core.py`](../backend/star_manager/services/mod_database_core.py)、[`mod_database.py`](../backend/star_manager/services/mod_database.py)、[`card_database.py`](../backend/star_manager/services/card_database.py)、[`plugin_library.py`](../backend/star_manager/services/plugin_library.py)、[`achievements.py`](../backend/star_manager/services/achievements.py)。
 
@@ -81,33 +95,47 @@
 
 ### 2.3 `thumbnails/`：zipmod 物品缩略图缓存
 
+工作室物品重建使用当前 3D 预览截图。PNG 写回物品 zipmod 的 `abdata/studio_thumbnails/<group>-<category>-<slot>-<GUID哈希>.png`，同步源文件大小/修改时间并用下述来源键生成新缓存 URL。新图和索引写入后移除该物品被替换且无其他索引引用的缓存。缓存丢失时，建库或按物品加载可以从包内重新提取。
+
+工作室 PNG 使用独立路径 `<runtime>/thumbnails/studio/<sha256>.png`。键包含物品 GUID、CSV、group/category/slot，以及图片来源归档绝对路径、大小、纳秒修改时间、成员路径、偏移和 CRC。建库读取本包 PNG，后台 `complete_studio_thumbnails` 可从独立图片包补缺；只在完整解码验证后原子写入。缺图状态仍为 `not_applicable`。删除缓存后，自身包图片可通过物品 GET 恢复，外包图片需重新运行补全工具。已有图片不会因独立图片包更新自动替换。详见[工作室缩略图](mod_manage/standard_mod_structure_record.md#工作室缩略图提取与补全2026-11-17)。
+
 位置：`<runtime>/thumbnails/<sha1 前两位>/<sha1 接下来两位>/<sha1>.png`
 
-- 缓存内容是从 zipmod 或游戏 `abdata` 提取、转换得到的 PNG。
+- 缓存内容从 zipmod 或游戏 `abdata` 提取；Unity 纹理转换输出 PNG，直接图片分支可保留 JPEG 源字节，因此 `.png` 扩展名不能保证实际编码，读取方须检查文件头。
 - 键由 `zipmod_guid`、`item_id`、`thumb_ab`、`thumb_tex` 组成；数据库在 `mod_items.thumbnail_cache_path` 保存路径和状态。
+- 普通物品重建以目标 CSV、物品 ID 及 PNG 内容生成新图路径，写入新图和 CSV 时同步移除已被替换的独立图片及无引用的旧版截图。提交索引后清理对应的无引用缓存。
 - 单次建库内还有 `UnityThumbnailBundleCache` 和 `ThumbnailSourceCache`，分别复用已加载的 Unity3D 缩略图包/目标对象解码结果和同一来源的输出文件；Unity3D 包加载时不会预先解码所有图片，只有命中的 `ThumbTex` 或 fallback 对象才会执行 `obj.read()`。
 - 物品资源解析成功后会复用已有输出文件；缺失、异常或相关 zipmod 重建时按数据库状态重试。
 - 删除 PNG 是可重建操作，但 SQLite 可能暂时仍指向旧路径；删除后应执行相关模组/物品重建或重新提取缩略图。
 - 当前没有面向用户的全局“清空缩略图缓存”按钮，也没有通用的孤儿文件回收任务。
+- 可选 HS2 插件 `StarManager.ThumbnailCache` 0.3.2 后台只读现有 SQLite 和这里的 PNG/JPEG，不生成第二份磁盘索引或图片。原版图片使用 `thumbnails/builtin/`。WIC 后台检查编码、解码并默认缩至最长边256px，传回底部起行 RGBA32；主线程每帧最多上传一张，已准备结果按当前可见绑定优先。源图最多32 MiB/32768单边/64M像素，输出64..512px可配置。游戏内默认128 MiB软纹理预算，仅在超预算或4096条目时按LRU淘汰，活动图片固定驻留；256条待处理需求合并在途请求，并发队列与主线程缓冲合计最多4张已解码RGBA（默认1 MiB、512px时4 MiB），另有原生结果和工作中源图的瞬时CPU内存。原生回退新增单条bundle字节复用（默认32 MiB，可0..128 MiB），路径/成员/大小/时间失效，返回独立副本供CAB改写，CPU内存独立于纹理预算；失败key最多2048条、默认冷却30秒，过期可见条目自动重试。每60秒重查数据库及图片大小/时间戳；F8手动刷新并清除失败冷却与bundle复用，只释放插件拥有的Unity对象。整段Update、绑定、实际缓存重复解码与回退阶段统计及2ms非硬上限边界见[插件README](../tools/star-manager-thumbnail-cache/README.md)和[实机验证记录](game-item-probe.md)。
 
 实现：[`mod_database_assets.py`](../backend/star_manager/services/mod_database_assets.py)、[`mod_database_queries.py`](../backend/star_manager/services/mod_database_queries.py)。
 
-### 2.4 `card_previews/`：人物卡、服装卡和场景卡标准化预览缓存
+### 2.4 本地卡片封面与旧版 `card_previews/`
 
-位置：`<runtime>/card_previews/<sha1 前两位>/<sha1 接下来两位>/<sha1>.png`
+- 人物卡、服装卡和场景卡的列表和详情都从现有卡片读取原尺寸 PNG 封面，响应只到 `IEND`。HTTP 继续使用源文件签名、ETag 和条件请求。
+- 场景卡树预先检查 StudioNEOV2 标记并记录 PNG 封面的结束位置。目录列表和图片接口共享最多 8192 条进程内检查记录，按路径、文件大小和纳秒时间戳校验，命中时跳过文件内容检查。普通 PNG 的检查结果也会复用。
+- 后端不再生成落盘缩略图。建库、改收藏、评分、标签、资料和封面也不再写入预览副本。
+- 后端启动时在后台清理本运行时 `card_previews/` 内符合旧版两级 SHA-1 分片格式的 PNG。清理只处理普通文件和空分片目录。
+- 游戏内目录插件从 0.1.6 起直接读取源卡封面。旧版 `character_cards.preview_cache_path` 保留在 SQLite schema 中供原有数据库和删除路径兼容。
 
-- 人物卡和服装卡默认生成标准 `252 x 352` 的 PNG；场景卡使用独立的 `320 x 180` 目标尺寸，供场景卡横向网格和详情预览使用，避免每次直接解码原始大图。
-- 键包含人物卡绝对路径、源文件大小、`mtime_ns` 和目标尺寸；源文件变化或尺寸变化会得到新键。
-- 服装卡复用同一目录，键同样包含服装卡绝对路径、源文件大小、`mtime_ns` 和目标尺寸；服装卡的附加信封不会被写入标准化预览。
-- 键包含目标尺寸，因此同一个源文件的 `252 x 352` 与 `320 x 180` 预览不会相互覆盖；`character_cards.preview_cache_path` 保存人物卡当前索引使用的路径。
-- 删除后会在下次人物卡列表/建库时重新生成；删除单张人物卡时，已知的对应预览缓存会一并删除。
-- 旧版本或路径变化造成的孤儿预览文件不会被全局自动清理，可以在后端停止后清理整个目录，再重建人物卡数据库。
+实现见 [图片接口](../backend/app/server.py)和[旧缓存清理](../backend/star_manager/services/card_library.py)。
 
-实现：[`card_library.py`](../backend/star_manager/services/card_library.py)、[`card_database.py`](../backend/star_manager/services/card_database.py)。
+### 2.4.0 `StarManager.CharacterCardDirectoryCache`：游戏内人物卡目录只读快照
+
+位置：游戏 `BepInEx/config/star.manager.charactercarddirectorycache.cfg` 指向的 `<runtime>/star_manager.sqlite`；插件本身不生成持久化索引。
+
+- 插件后台只读查询 `character_cards`，在内存中保存 `file_path`、姓名、UID、性别、文件大小和 `mtime_ns`。
+- `AddList` 进入目录时仍枚举当前目录 PNG，但只有当每个文件的路径、性别、大小和 `mtime_ns` 都与 SQLite 匹配时才跳过原生完整卡片读取；数据库错误、过期、缺失或下载/预设调用都回退原生流程。
+- 列表封面直接读取源卡的 PNG 字节，截止到 `IEND`。点击卡片后由游戏原生 `LoadCharaFile` 加载完整卡片。
+- 内存快照随插件刷新间隔更新；删除 DLL 或将 `General/Enabled` 设为 false 后，游戏恢复原生目录加载。删除 SQLite 前仍需遵循主索引的备份和成就状态边界。
+
+实现和验证边界见[人物卡目录缓存插件](character-card-directory-cache.md)。
 
 #### 卡片预览加载统一规则
 
-所有卡片类型的列表预览都必须复用 `card_previews/`、`LazyThumbnail` 和可视区域虚拟渲染逻辑。列表接口只返回轻量元数据和带源文件签名的预览 URL；前端通过 `IntersectionObserver` 请求视口附近的图片，不能为渲染列表直接读取或解码原始卡片 PNG。完整卡片解析和原图请求仅允许发生在用户打开单卡详情后。新增卡片类型时，若无法遵循该规则，必须在对应页面文档和本文登记明确的性能与缓存边界。
+卡片列表接口返回轻量元数据和带源文件签名的预览 URL。虚拟网格复用 `LazyThumbnail` 和 `IntersectionObserver`，只请求视口附近的原始封面。完整卡片解析留在详情入口。
 
 ### 2.4.1 `remote_character_pages/`：网站人物卡与场景卡页面缓存
 
@@ -129,7 +157,7 @@
 
 实现：[`card_library.py`](../backend/star_manager/services/card_library.py)。
 
-### 2.6 `model_previews/`：物品模型 GLB 缓存
+### 2.6 物品模型预览缓存
 
 位置：`<runtime>/model_previews/<sha1 前两位>/<sha1>.glb`，有时同目录还有 `<sha1>-half.glb`。
 
@@ -137,6 +165,16 @@
 - 模组库预览键包含物品 ID、zipmod 修改时间、MainAB、MainData 和预览转换版本（当前为 `main-data-v17-png-no-optimize`）；工作台预览键包含工程 Unity3D 绝对路径、文件大小、修改时间、MainData、Kind 和转换版本（当前为 `workbench-main-data-v3-png-no-optimize`）。相同输入命中已有 GLB 时不重复转换；贴图编码器从 PNG `optimize=True` 改为 `optimize=False` 后会生成新键。工作台替换贴图或修改资源后也会生成新的缓存键。
 - Electron 在正常 `before-quit` 阶段删除整个 `model_previews` 目录，因此它主要是跨请求、单次运行期间的缓存。
 - 崩溃或强制终止可能留下旧文件；应用启动前或后端停止后可以删除。删除后重新打开模型预览即可生成。
+
+Unity 服装和四类头发的贴图预检缓存位于 `<runtime>/unity_texture_preflight/`。缓存键使用源 bundle 的 SHA-256 和预检算法版本，同一包的不同物品共用结果。`<key>.cache` 记录修复数量和资源长度。需要修复或展开的资源存于同名 `.unity3d`，先发布资源再原子替换元数据。带内嵌资源的旧 `.cache` 在首次成功读取后迁移。缓存跨应用启动保留，按最近使用时间淘汰至最多 2048 项、512 MiB，统计包括元数据和资源。可在关闭应用后删除缓存，重新预览时按需生成。 [缓存实现](../backend/star_manager/services/unity_preview.py)
+
+BC7 兼容修复使用新的预检算法版本。服装重新打开时生成当前版本的条目，旧条目随正常淘汰回收。 [BC7 转换与容错](unity6-native-preview.md#sakuraba-ycyz-非对齐-bc7-预览修复2026-11-21)
+
+Unity Player 还在内存中保留一份已初始化的 Furuta Yuka 默认发型模板。服装和女姿势在 shader 包路径、大小、修改时间一致时实例化该模板。切换物品销毁当前发型实例，Player 退出释放模板及材质。模板使用过的 bundle 文件句柄在初始化后立即关闭，发件预览可独立打开同一资源。详见 [Furuta Yuka 服装模特](unity6-native-preview.md#furuta-yuka-服装模特)。
+
+预检可以为受支持的单块或多块 LZMA UnityFS 生成最大 128 MiB 的未压缩副本，包括在此范围内重新序列化的贴图修复副本。支持硬链接时，缓存和 `model_previews/unity/` 下的会话文件共用数据。关闭会话和淘汰缓存各自移除对应路径。硬链接不可用时沿用分块复制。磁盘空间不足以生成展开副本时，普通包使用源包提取出的压缩副本，需修复的包使用 LZ4 修复副本。 [预检与缓存复用](unity6-native-preview.md#命中预检缓存时复用文件2026-11-21)
+
+同一 Unity Player 在关闭预览后最多保留一个服装主包 10 秒，供同包服装切换或重开复用。适用资源来自硬链接预检缓存，单包最多 128 MiB，服装没有外部贴图包。源内容摘要和缓存文件身份共同决定是否复用。跨包或跨类别切换、加载失败和 Player 退出时释放资源，会话目录清理与 Player 的闲置退出沿用原时限。 [服装首帧验证](unity6-native-preview.md#短期保留服装资源包2026-11-21)
 
 实现：[`model_preview.py`](../backend/star_manager/services/model_preview.py)、[`main.cjs`](../electron/main.cjs)。
 
@@ -203,9 +241,14 @@
 
 ### 3.4 模组管理列表滚动位置
 
+- `modSelectionAnchorId` 仅在 renderer 内存中保存模组 Shift 连选起点 ID；滚动追加记录时保留，退出多选、筛选/排序、重载、表头全选或起点移出列表后清空。按当前已加载记录的显示顺序选区间，不缓存或读取尚未加载的筛选结果；见[主布局](frontend-ui/main-layout.md#模组列表-shift-区间选择2026-10-29)。
+- 物品顶部 Kind 类别导航（类别/子类别页面、分区、类别和 Kind）使用 localStorage 键 `star-manager.item-kind-navigation` 跨 renderer 重载及应用重启保存；只持久化这一组顶部导航状态，不包含搜索、作者、来源、状态或依赖筛选。读取时按当前类别表校验，旧值或损坏值回退默认。它是本地 UI 偏好，不属于数据库、游戏目录或可重建缓存；见[主布局](frontend-ui/main-layout.md#物品顶部-kind-导航状态持久化2026-11-01)。
+- 模组详情页签 `modTab` 保留在 renderer 会话内，切换浏览模式或返回页面时复用，重载后默认为「详情」。物品详情和工具在同一页显示。见[主布局](frontend-ui/main-layout.md#物品详情与工具合并2026-11-20)。
 - 位置是 `App.vue` 的 renderer 进程内状态，按 `mods` 和 `items` 分别保存模组浏览、物品浏览列表的垂直 `scrollTop`，没有存储键，也不写入 `localStorage`。两种浏览模式已加载的行数据、分页 `offset` / `hasMore` 和加载标记也属于同一份进程内状态。
 - 页面切换期间由应用壳层的 `KeepAlive` 优先保留模组管理实例和实际滚动容器；`App.vue` 在切页前同步捕获已注册容器的 `scrollTop`。刷新页面或重启应用后，这段内存状态会自然清空。
-- 列表异步加载、浏览模式切换和应用视图返回时由应用壳层再次尝试恢复；返回任一浏览模式时，如果首批或增量请求仍在进行，不会重复发起 reset 请求，已加载批次会继续保留。筛选重载或数据库内容变化时，浏览器会按新的内容高度自然限制滚动位置。
+- 列表异步加载、浏览模式切换和应用视图返回时由应用壳层再次尝试恢复；模组浏览仍复用在途加载，物品浏览离开时取消在途列表读取并保留已加载批次，返回后只重新加载缺失的可视页；首屏未完成时释放 loading/reset 锁并允许重新请求。筛选重载或数据库内容变化时，浏览器会按新的内容高度自然限制滚动位置。
+- 物品 `itemPageRequests`、已加载页集合、稀疏记录数组和空闲预取计时器仅驻留 renderer 内存。滚动时取消可视范围前后各一页之外的在途读取；空闲 500ms 后后台单路补齐，离页、筛选重置或游戏目录变化停止并取消。取消不清除已经返回的记录，也不删除任何缩略图缓存；取消页不进入已加载集合。Electron 的 requestId/AbortController 表按 renderer 隔离并在请求结束/窗口销毁时释放，HTTP 断开使后端中断对应查询。详见[主布局的取消协议](frontend-ui/main-layout.md#物品可视区请求取消与空闲预取2026-10-27)。
+- `itemDatabase.total` 属于当前物品查询的分页状态，仅由 `/mods/items` 查询及显式重置维护；`/mods/database` 的全库计数只更新统计字段，不能覆盖它，否则迟到汇总会令预取重建错误长度的稀疏数组并清掉已加载页。缺库/全库为空仍统一清理；见[删除后空白竞态修复](frontend-ui/main-layout.md#删除后返回物品列表偶发空白2026-11-14)。
 - 应用重启不会影响模组数据库、筛选条件来源或游戏目录，只会让列表滚动位置回到初始位置。
 
 实现：[`ModsView.vue`](../src/components/views/ModsView.vue)、[`App.vue`](../src/App.vue)。
@@ -252,6 +295,7 @@ Electron 还可能在默认 user data 目录维护 `Cache`、`Code Cache`、`GPU
 | `ThumbnailSourceCache.results` | 同一建库任务内复用同一来源生成的缩略图结果 | 一次建库调用 |
 | `model_preview.py` 的 transform matrix cache | 复用同一 Unity3D 预览转换中的世界矩阵 | 一次模型预览转换 |
 | `model_preview.py` 的 texture cache | 复用同一模型预览转换中已导出的纹理 PNG | 一次模型预览转换 |
+| `unity_preview.py` 的 ChaListData 材质行缓存 | 按原版列表路径、修改时间、大小和类别复用服装及 Kind 348 花纹行 | 后端进程内最多 64 项 |
 
 这些对象不能通过删除文件清理；重启相关进程即可释放。
 
@@ -269,6 +313,7 @@ Electron 还可能在默认 user data 目录维护 `Cache`、`Code Cache`、`GPU
 | 路径/模式 | 用途 | 当前行为和清理边界 |
 | --- | --- | --- |
 | `<runtime>/thumbnail_uploads/preview-*.png` | HTTP 图片上传的短暂落盘文件 | 请求结束后在 `finally` 中删除；进程异常退出可能遗留，确认没有上传任务后可清理 |
+| `<runtime>/star-manager.log` | 当前应用会话的主进程、renderer、任务及 Python 后端输出 | UTF-8，主实例每次启动覆盖旧文件，同次持续追加；第二次启动唤起已有窗口不覆盖，不参与缓存命中，详见[会话日志](frontend-ui/runtime-log-layout.md#日志页面移除与文件记录2026-11-14) |
 | `<runtime>/thumbnail_profile.log` | 未进入数据库建库 profiling 会话时的缩略图性能记录 | 诊断日志，不参与缓存命中；没有通用轮转策略 |
 | `<runtime>/thumbnail_profile.jsonl` | 最近一次数据库建库的详细缩略图 profiling | 每次建库开始时覆盖；诊断日志，不是缩略图数据，记录含 run ID |
 | `<runtime>` 下的手工分析/解密/测试目录 | 脚本或人工操作产生的分析结果 | 当前维护应用没有统一目录管理，不能仅凭目录名推断为应用缓存 |
@@ -289,6 +334,7 @@ Electron 还可能在默认 user data 目录维护 `Cache`、`Code Cache`、`GPU
 | `apps/.dotnet-home/` | .NET CLI/NuGet 工具缓存 | 服务于 Card metadata 插件测试/构建，不属于用户运行时 |
 | `apps/dist/` | Vite 构建产物 | 生成物，不是运行时缓存；`npm run build` 会重建 |
 | `apps/build/`、`apps/release/`、`apps/release-packaged/`、`apps/extracted/` | PyInstaller/electron-builder 或提取产物 | 生成物，不是用户 runtime 缓存 |
+| `apps/build/unity6-preview-builtin/`、`apps/build/unity6-preview/`、`apps/build/unity6-preview-sessions/`、`apps/build/unity6-preview-source-check/`、`apps/build/unity6-preview-reference/`、`apps/build/unity6-preview-smoke-*`、`apps/build/unity6-preview-samples-*` | 当前及历史 Unity 6 Built-in 构建、只读提取副本/请求/报告/截图、请求路径检查、XRM 静态摘要与 Player 验证输出 | 关闭预览器后可删除，开发或打包需重新生成当前 Player。模型切换时释放临时实例材质、服装合成 RT 和只读打开的花纹包。源码和验证边界见 [Unity 6 原生预览器](unity6-native-preview.md) |
 
 `node_modules/`、`backend/.vendor/`、依赖包和工作台导出目录也不是应用缓存：它们分别是依赖/运行资源或用户明确生成的输出，不能套用缓存清理规则。
 
@@ -296,7 +342,8 @@ Electron 还可能在默认 user data 目录维护 `Cache`、`Code Cache`、`GPU
 
 | 目标 | 风险等级 | 建议 |
 | --- | --- | --- |
-| `ais_card_cache.json`、`card_previews/`、`clothes_card_index.sqlite`、`model_previews/` | 低 | 停止相关进程后可删除，再按需自动生成；模型预览正常退出通常已自动清理 |
+| `card_previews/` | 低 | 旧版卡片缩略图副本，新版后端启动时清理 |
+| `ais_card_cache.json`、`clothes_card_index.sqlite`、`model_previews/`、`unity_texture_preflight/` | 低 | 停止相关进程后可删除，再按需自动生成；普通预览会话正常退出即清理，Unity 预检缓存跨启动保留 |
 | `thumbnails/` | 中 | 可重建，但删除后需重建/重新提取以恢复 SQLite 路径指向的文件 |
 | `thumbnail_uploads/`、旧 profiling 日志 | 低 | 确认没有运行中的任务后清理 |
 | `unity3d_open/`、`unity3d_preprocessed/` | 中 | 先确认外部工具和工作台写回流程结束；它们可能是用户下一步操作的输入 |

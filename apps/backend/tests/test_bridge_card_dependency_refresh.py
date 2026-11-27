@@ -10,6 +10,25 @@ import bridge  # noqa: E402
 
 
 class CardDependencyRefreshTaskTests(unittest.TestCase):
+    def test_remote_file_progress_survives_task_serialization_and_result_assignment(self):
+        task = bridge.TaskState(id="task", task_type="download_card_missing_mods")
+        files = {
+            "a": {"phase": "download", "download_progress": 12, "downloaded_bytes": 120},
+            "b": {"phase": "download", "download_progress": 77, "downloaded_bytes": 770},
+        }
+        snapshots = []
+
+        def fake_download(*args, progress_callback, **kwargs):
+            progress_callback(20, "downloading", {"phase": "download", "file_progress": files})
+            snapshots.append(task.to_dict())
+            return {"ok": True, "affected_mod_guids": [], "message": "done"}
+
+        with patch.object(bridge, "download_card_missing_mods", side_effect=fake_download):
+            bridge.run_task(task, {"game_dir": "D:/HS2", "remote_ids": [1, 2]})
+        self.assertEqual(snapshots[0]["file_progress"], files)
+        self.assertEqual(task.to_dict()["file_progress"], files)
+        self.assertEqual(task.status, "completed")
+
     def test_cancel_control_marks_remote_download_for_cancellation(self):
         store = bridge.TaskStore()
         task = bridge.TaskState(id="task", task_type="download_card_missing_mods", status="running")

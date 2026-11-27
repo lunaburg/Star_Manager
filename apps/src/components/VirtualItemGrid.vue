@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 import LazyThumbnail from "./LazyThumbnail.vue";
 
 const props = defineProps({
@@ -9,7 +9,7 @@ const props = defineProps({
   isMapSceneItem: { type: Function, required: true }
 });
 
-const emit = defineEmits(["item-click", "item-dblclick", "item-contextmenu"]);
+const emit = defineEmits(["item-click", "item-dblclick", "item-contextmenu", "visible-range"]);
 
 const canvas = ref(null);
 const viewport = reactive({
@@ -26,6 +26,7 @@ const metrics = reactive({
 let scrollParent = null;
 let resizeObserver = null;
 let viewportRaf = 0;
+let viewportActive = false;
 
 function findScrollParent(element) {
   let parent = element?.parentElement || null;
@@ -38,15 +39,16 @@ function findScrollParent(element) {
 }
 
 function scheduleViewportUpdate() {
-  if (viewportRaf) return;
+  if (!viewportActive || viewportRaf) return;
   viewportRaf = window.requestAnimationFrame(() => {
     viewportRaf = 0;
-    updateViewport();
+    if (updateViewport()) emitVisibleRange();
   });
 }
 
 function updateViewport() {
-  if (!scrollParent) return;
+  if (!viewportActive || !canvas.value?.isConnected || !scrollParent?.isConnected) return false;
+  if (!scrollParent.clientWidth || !scrollParent.clientHeight) return false;
   viewport.scrollTop = scrollParent.scrollTop;
   viewport.height = scrollParent.clientHeight;
   viewport.width = scrollParent.clientWidth;
@@ -56,6 +58,7 @@ function updateViewport() {
   const cardWidth = Math.max(104, (contentWidth - (metrics.columns - 1) * 2) / metrics.columns);
   metrics.cardHeight = Math.ceil(cardWidth + 20);
   metrics.rowHeight = metrics.cardHeight + 2;
+  return true;
 }
 
 const rowCount = computed(() => Math.ceil(props.rows.length / metrics.columns));
@@ -68,12 +71,19 @@ const endRow = computed(() => Math.min(
 const visibleEntries = computed(() => {
   const start = startRow.value * metrics.columns;
   const end = Math.min(props.rows.length, endRow.value * metrics.columns);
-  return props.rows.slice(start, end).map((row, index) => ({
-    row,
+  return Array.from({ length: Math.max(0, end - start) }, (_, index) => ({
+    row: props.rows[start + index] || null,
     index: start + index
   }));
 });
 const offsetTop = computed(() => startRow.value * metrics.rowHeight);
+
+function emitVisibleRange() {
+  if (!viewportActive || !canvas.value?.isConnected) return;
+  const start = startRow.value * metrics.columns;
+  const end = Math.min(props.rows.length, endRow.value * metrics.columns);
+  emit("visible-range", { start, end });
+}
 
 function isSelected(row) {
   if (props.selectedId == null) return false;
@@ -85,32 +95,52 @@ function handleScroll() {
 }
 
 function bindViewport() {
+  if (viewportActive) return;
   scrollParent = findScrollParent(canvas.value);
   if (!scrollParent) return;
+  viewportActive = true;
   scrollParent.addEventListener("scroll", handleScroll, { passive: true });
   resizeObserver = typeof ResizeObserver === "function"
     ? new ResizeObserver(scheduleViewportUpdate)
     : null;
   resizeObserver?.observe(scrollParent);
   updateViewport();
+  window.addEventListener("resize", scheduleViewportUpdate, { passive: true });
+  scheduleViewportUpdate();
 }
 
 onMounted(() => {
   bindViewport();
-  window.addEventListener("resize", scheduleViewportUpdate, { passive: true });
+  void nextTick(emitVisibleRange);
 });
 
-onBeforeUnmount(() => {
+function unbindViewport() {
+  viewportActive = false;
   if (viewportRaf) window.cancelAnimationFrame(viewportRaf);
+  viewportRaf = 0;
   scrollParent?.removeEventListener("scroll", handleScroll);
   resizeObserver?.disconnect();
+  resizeObserver = null;
+  scrollParent = null;
   window.removeEventListener("resize", scheduleViewportUpdate);
-});
+}
+
+onActivated(bindViewport);
+onDeactivated(unbindViewport);
+onBeforeUnmount(unbindViewport);
 
 watch(
-  () => props.rows.length,
+  () => [
+    props.rows.length,
+    startRow.value,
+    endRow.value,
+    metrics.columns,
+  ],
   () => {
-    void nextTick(updateViewport);
+    void nextTick(() => {
+      updateViewport();
+      emitVisibleRange();
+    });
   }
 );
 </script>
@@ -133,23 +163,26 @@ watch(
     >
       <button
         v-for="entry in visibleEntries"
-        :key="`${entry.row.sourceType}:${entry.row.id}`"
+        :key="(entry.row ? `${entry.row.sourceType}:${entry.row.id}` : `placeholder:${entry.index}`)"
         v-memo="[entry.row, isSelected(entry.row)]"
         type="button"
         class="compact-item-card"
-        :data-item-key="`${entry.row.sourceType || 'mod'}:${entry.row.id}`"
+        :data-item-key="entry.row ? `${entry.row.sourceType || 'mod'}:${entry.row.id}` : undefined"
         :class="[
+          { 'compact-item-card--loading': !entry.row },
           { selected: isSelected(entry.row) },
-          props.badgeClass(entry.row.status),
-          { 'is-builtin': entry.row.isBuiltin }
+          entry.row ? props.badgeClass(entry.row.status) : '',
+          { 'is-builtin': entry.row?.isBuiltin }
         ]"
-        :title="`${entry.row.name}\n${entry.row.kind}\n${entry.row.author} · ${entry.row.sourceMod}`"
+        :disabled="!entry.row"
+        :title="entry.row ? `${entry.row.name}\n${entry.row.kind}\n${entry.row.author} · ${entry.row.sourceMod}` : '正在读取物品信息'"
         role="listitem"
-        @click="emit('item-click', entry.row)"
-        @dblclick="emit('item-dblclick', entry.row)"
-        @contextmenu.prevent="emit('item-contextmenu', entry.row, $event)"
+        @click="entry.row && emit('item-click', entry.row)"
+        @dblclick="entry.row && emit('item-dblclick', entry.row)"
+        @contextmenu.prevent="entry.row && emit('item-contextmenu', entry.row, $event)"
       >
-        <span class="compact-item-image">
+        <template v-if="entry.row">
+          <span class="compact-item-image">
           <LazyThumbnail
             v-if="entry.row.thumbnailUrl && (entry.row.isStudio || entry.row.status === 'ready' || props.isMapSceneItem(entry.row))"
             :src="entry.row.thumbnailUrl"
@@ -160,10 +193,12 @@ watch(
             <b>{{ entry.row.status === 'ready' ? (props.isMapSceneItem(entry.row) ? 'MAP' : 'PNG') : 'MISS' }}</b>
             <small>{{ entry.row.status }}</small>
           </span>
+          </span>
           <span v-if="entry.row.status !== 'ready'" class="compact-item-status">{{ entry.row.status }}</span>
           <span v-if="entry.row.isBuiltin" class="compact-item-source">本体</span>
-        </span>
-        <span class="compact-item-name">{{ entry.row.name }}</span>
+          <span class="compact-item-name">{{ entry.row.name }}</span>
+        </template>
+        <span v-else class="compact-item-loading-label" aria-hidden="true"></span>
       </button>
     </div>
   </div>

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -86,18 +87,33 @@ namespace StarManager.GameItemProbe
                 nextInitialScan = Time.realtimeSinceStartup + 2f;
                 try
                 {
+                    Stopwatch captureTimer = Stopwatch.StartNew();
                     SnapshotState captured = GameItemSnapshotBuilder.Build(Logger);
                     snapshot = captured;
                     server.Publish(captured);
+                    Stopwatch snapshotWriteTimer = Stopwatch.StartNew();
                     WriteSnapshotFile(captured);
+                    snapshotWriteTimer.Stop();
+                    captureTimer.Stop();
                     staticSnapshotCaptured = captured.ListControlFound
                         && captured.Items != null
                         && captured.Items.Count > 0;
+                    SnapshotTimings timings = captured.Timings ?? new SnapshotTimings();
                     Logger.LogInfo(
                         $"Captured {captured.Items.Count} game items and "
                         + $"{captured.ResolverRecords.Count} resolver records; "
                         + $"listControl={captured.ListControlFound}; "
-                        + $"catalogReady={staticSnapshotCaptured}."
+                        + $"catalogReady={staticSnapshotCaptured}; "
+                        + $"timingMs="
+                        + $"uarRead:{timings.UarReadMs:F1}, "
+                        + $"uarIndex:{timings.UarIndexMs:F1}, "
+                        + $"itemList:{timings.ItemListReadMs:F1}, "
+                        + $"current:{timings.CurrentStateMs:F1}, "
+                        + $"context:{timings.ContextReadMs:F1}, "
+                        + $"json:{timings.JsonSerializationMs:F1}, "
+                        + $"snapshotWrite:{snapshotWriteTimer.Elapsed.TotalMilliseconds:F1}, "
+                        + $"buildTotal:{timings.BuildTotalMs:F1}, "
+                        + $"captureTotal:{captureTimer.Elapsed.TotalMilliseconds:F1}."
                     );
                 }
                 catch (Exception exception)
@@ -286,14 +302,23 @@ namespace StarManager.GameItemProbe
 
         internal static SnapshotState Build(ManualLogSource logger)
         {
+            Stopwatch buildTimer = Stopwatch.StartNew();
+            SnapshotTimings timings = new SnapshotTimings();
+
+            Stopwatch phaseTimer = Stopwatch.StartNew();
             DateTime capturedAt = DateTime.UtcNow;
             List<ResolverRecord> resolverRecords = ReadResolverRecords(logger);
+            timings.UarReadMs = phaseTimer.Elapsed.TotalMilliseconds;
+
+            phaseTimer.Restart();
             Dictionary<string, List<ResolverRecord>> resolverByKey =
                 resolverRecords
                     .Where(record => record.CategoryNo.HasValue)
                     .GroupBy(record => MakeKey(record.CategoryNo.Value, record.LocalSlot))
                     .ToDictionary(group => group.Key, group => group.ToList());
+            timings.UarIndexMs = phaseTimer.Elapsed.TotalMilliseconds;
 
+            phaseTimer.Restart();
             ChaListControl listControl = FindListControl(logger, out string listSource);
             var items = new List<ItemRecord>();
             if (listControl != null)
@@ -313,8 +338,15 @@ namespace StarManager.GameItemProbe
                     );
                 }
             }
+            timings.ItemListReadMs = phaseTimer.Elapsed.TotalMilliseconds;
 
+            phaseTimer.Restart();
             CurrentState current = ReadCurrentState(listControl, resolverByKey, logger);
+            timings.CurrentStateMs = phaseTimer.Elapsed.TotalMilliseconds;
+
+            phaseTimer.Restart();
+            ContextState context = BuildContext(logger, resolverByKey);
+            timings.ContextReadMs = phaseTimer.Elapsed.TotalMilliseconds;
             var snapshot = new SnapshotState
             {
                 SchemaVersion = 3,
@@ -324,11 +356,15 @@ namespace StarManager.GameItemProbe
                 Items = items,
                 ResolverRecords = resolverRecords,
                 Current = current,
-                Context = BuildContext(logger, resolverByKey),
+                Context = context,
                 Error = null,
                 ResolverByKey = resolverByKey,
+                Timings = timings,
             };
+            phaseTimer.Restart();
             snapshot.FullJson = SnapshotJson.Write(snapshot);
+            timings.JsonSerializationMs = phaseTimer.Elapsed.TotalMilliseconds;
+            timings.BuildTotalMs = buildTimer.Elapsed.TotalMilliseconds;
             return snapshot;
         }
 
@@ -1728,6 +1764,7 @@ namespace StarManager.GameItemProbe
         internal string Error;
         internal string FullJson;
         internal Dictionary<string, List<ResolverRecord>> ResolverByKey;
+        internal SnapshotTimings Timings;
 
         internal static SnapshotState CreateError(Exception exception)
         {
@@ -1769,6 +1806,17 @@ namespace StarManager.GameItemProbe
             snapshot.FullJson = SnapshotJson.Write(snapshot);
             return snapshot;
         }
+    }
+
+    internal sealed class SnapshotTimings
+    {
+        internal double UarReadMs;
+        internal double UarIndexMs;
+        internal double ItemListReadMs;
+        internal double CurrentStateMs;
+        internal double ContextReadMs;
+        internal double JsonSerializationMs;
+        internal double BuildTotalMs;
     }
 
     internal sealed class ItemRecord

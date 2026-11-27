@@ -13,10 +13,20 @@ logRendererBoot("main.js module evaluation started");
 import { createApp } from "vue";
 import App from "./App.vue";
 import "./styles.css";
+import "./responsive.css";
 
 logRendererBoot("imports resolved");
 
 const app = createApp(App);
+app.config.errorHandler = (error, _instance, info) => {
+  console.error(`[Vue Error] ${info}`, error?.stack || String(error));
+};
+window.addEventListener("error", event => {
+  console.error("[Renderer Error]", event.error?.stack || event.message);
+});
+window.addEventListener("unhandledrejection", event => {
+  console.error("[Unhandled Rejection]", event.reason?.stack || String(event.reason));
+});
 logRendererBoot("createApp completed");
 
 app.mount("#app");

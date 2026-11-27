@@ -507,6 +507,51 @@ class ItemPaginationTests(unittest.TestCase):
 
 
 class ZipmodExportTests(unittest.TestCase):
+    def test_zipmods_support_allowlisted_sorting_before_pagination(self):
+        with TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "mod_database.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            try:
+                init_db(conn)
+                now = "2026-01-01T00:00:00+00:00"
+                newer = "2026-01-02T00:00:00+00:00"
+                with conn:
+                    for guid, name, count, created in (
+                        ("z.guid", "Zulu", 1, newer),
+                        ("a.guid", "Alpha", 8, now),
+                        ("m.guid", "Mike", 4, now),
+                    ):
+                        conn.execute(
+                            """
+                            INSERT INTO zipmods (
+                                guid, name, item_count, file_size, file_path, relative_path, file_name,
+                                scan_status, last_scanned_at, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?, ?, ?)
+                            """,
+                            (guid, name, count, count * 100, f"/{name}.zipmod", f"{name}.zipmod", f"{name}.zipmod", newer, created, newer),
+                        )
+            finally:
+                conn.close()
+
+            by_name = list_zipmods(db_path=db_path, sort_by="name", limit=2)
+            by_count = list_zipmods(db_path=db_path, sort_by="item_count", sort_order="desc")
+            by_created = list_zipmods(db_path=db_path, sort_by="created_at")
+            newest_first = list_zipmods(db_path=db_path, sort_by="created_at", sort_order="desc", limit=2)
+            newest_next = list_zipmods(db_path=db_path, sort_by="created_at", sort_order="desc", limit=2, offset=2)
+            invalid = list_zipmods(db_path=db_path, sort_by="name; DROP TABLE zipmods")
+
+        self.assertEqual([row["name"] for row in by_name["rows"]], ["Alpha", "Mike"])
+        self.assertTrue(by_name["has_more"])
+        self.assertEqual([row["item_count"] for row in by_count["rows"]], [8, 4, 1])
+        self.assertEqual([row["name"] for row in by_created["rows"]], ["Alpha", "Mike", "Zulu"])
+        self.assertEqual([row["name"] for row in newest_first["rows"]], ["Zulu", "Mike"])
+        self.assertEqual([row["name"] for row in newest_next["rows"]], ["Alpha"])
+        self.assertTrue(newest_first["has_more"])
+        self.assertFalse(newest_next["has_more"])
+        self.assertEqual(invalid["filters"]["sort_by"], "guid")
+        self.assertEqual(len(invalid["rows"]), 3)
+
     def test_map_filters_separate_game_and_studio_and_include_dual_maps(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\..\test\hs2</GameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="mono-smoke\**\*.cs" />
+    <Reference Include="System.Drawing" />
+    <ProjectReference Include="..\StarManager.ThumbnailCache.csproj" />
+    <Reference Include="BepInEx"><HintPath>$(GameDir)\BepInEx\core\BepInEx.dll</HintPath></Reference>
+    <Reference Include="0Harmony"><HintPath>$(GameDir)\BepInEx\core\0Harmony.dll</HintPath></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(GameDir)\HoneySelect2_Data\Managed\Assembly-CSharp.dll</HintPath></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(GameDir)\HoneySelect2_Data\Managed\UnityEngine.dll</HintPath></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameDir)\HoneySelect2_Data\Managed\UnityEngine.CoreModule.dll</HintPath></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(GameDir)\HoneySelect2_Data\Managed\UnityEngine.UI.dll</HintPath></Reference>
+    <Reference Include="HS2_Sideloader"><HintPath>$(GameDir)\BepInEx\Plugins\HS2_BepisPlugins\HS2_Sideloader.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

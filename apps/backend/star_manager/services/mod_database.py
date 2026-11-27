@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 import io
+import json
 import os
 import re
 import sqlite3
@@ -11,12 +12,18 @@ from time import perf_counter
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 import xml.etree.ElementTree as ET
+from star_manager.services.studio_thumbnails import extract_studio_thumbnail, png_index, key_owners
 
 from star_manager.services.mod_database_core import (
     DEFAULT_DB_PATH,
     DEFAULT_THUMBNAIL_DIR,
+    CARD_DEPENDENCY_PARSER_VERSION,
+    CARD_DEPENDENCY_PARSER_VERSION_KEY,
+    DATABASE_BUILDER_VERSION,
+    MOD_INDEX_AUXILIARY_DIRS,
+    MOD_INDEX_GAME_DIR,
     VENDOR_DIR,
     CsvItem,
     ManifestData,
@@ -27,6 +34,11 @@ from star_manager.services.mod_database_core import (
     Unity3dStatus,
     ZipmodCandidate,
     init_db,
+    database_version_status,
+    get_database_metadata,
+    get_indexed_auxiliary_mod_dirs,
+    mod_library_roots,
+    parse_mod_types,
     set_database_metadata,
     timestamp_to_utc,
     utc_now,
@@ -77,6 +89,7 @@ from star_manager.services.mod_database_assets import (
     is_map_scene_item,
     is_unity3d_path,
     main_unity3d_reference_paths,
+    unreadable_unity3d_dependency_status,
     import_zipmod_item_thumbnail,
     summarize_unity3d_compression,
     iter_open_zip_csv_items,
@@ -88,6 +101,7 @@ from star_manager.services.mod_database_assets import (
     normalize_zip_path,
     normalize_abdata_path,
     preextract_zip_unity_thumbnails,
+    repack_zipmods_to_store,
     read_items_from_csv,
     read_manifest,
     repair_zipmod_unity3d_lzma,
@@ -111,6 +125,7 @@ from star_manager.services.mod_database_assets import (
     unity3d_provider_lookup_keys,
 )
 from star_manager.services.builtin_database import build_builtin_items_index
+from star_manager.services.remote_mod_index import refresh_zipmod_visibility
 from star_manager.services.card_library import (
     IGNORED_ROOT_CARD_DIRS,
     get_card_root,
@@ -181,11 +196,11 @@ def summarize_prepared_unity3d(
                 in_game += 1
         elif item.unity3d_status == "missing":
             missing += 1
-            if item.unity3d_error and len(missing_examples) < 3:
+            if item.unity3d_error and item.unity3d_error not in missing_examples and len(missing_examples) < 3:
                 missing_examples.append(item.unity3d_error)
         elif item.unity3d_status == "error":
             error += 1
-            if item.unity3d_error and len(missing_examples) < 3:
+            if item.unity3d_error and item.unity3d_error not in missing_examples and len(missing_examples) < 3:
                 missing_examples.append(item.unity3d_error)
 
     if error:
@@ -217,20 +232,50 @@ def thumbnail_error_indicates_unity3d_unreadable(item, thumbnail: ThumbnailResul
     return bool(main_references) and thumb_ab in main_references
 
 
+def iter_zipmod_file_stats(roots: tuple[Path, ...]) -> Iterable[tuple[Path, Path, os.stat_result]]:
+    # Scan the game's mods first so overlapping roots keep that relative path.
+    visited: set[Path] = set()
+    for root in roots:
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            directory_key = directory.resolve() if len(roots) > 1 else directory
+            if directory_key in visited:
+                continue
+            try:
+                entries = os.scandir(directory)
+            except OSError as error:
+                if directory == root and root != roots[0]:
+                    raise ValueError(f"无法读取附属模组目录：{root}") from error
+                continue
+            visited.add(directory_key)
+            with entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif entry.name.casefold().endswith(".zipmod"):
+                            yield root, Path(entry.path), entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+
+
 def build_candidates_from_file_stats(
     conn: sqlite3.Connection,
     game_dir: Path,
     force_full: bool,
     progress_callback: Callable[[str, int, int], None] | None = None,
     worker_count: int = 1,
+    *,
+    auxiliary_mod_dirs: Sequence[Path | str] = (),
 ) -> tuple[list[ZipmodCandidate], set[str], dict[str, int]]:
-    mods_dir = game_dir / "mods"
+    roots = mod_library_roots(game_dir, auxiliary_mod_dirs)
     existing_by_path = {
         str(row["file_path"]): row
         for row in conn.execute(
             """
             SELECT guid, name, version, author, file_path, relative_path,
-                   file_size, modified_at, scan_status, scan_error
+                   file_size, modified_at, scan_status, scan_error, mod_types_json
             FROM zipmods
             """
         )
@@ -240,7 +285,7 @@ def build_candidates_from_file_stats(
     # fields too, otherwise every unchanged duplicate is reread on each run.
     for row in conn.execute(
         """
-        SELECT guid, version, author, file_path, file_size, modified_at
+        SELECT guid, version, author, file_path, relative_path, file_size, modified_at, mod_types_json
         FROM duplicate_zipmods
         """
     ):
@@ -251,8 +296,9 @@ def build_candidates_from_file_stats(
                 "name": "",
                 "version": row["version"],
                 "author": row["author"],
+                "mod_types_json": row["mod_types_json"],
                 "file_path": row["file_path"],
-                "relative_path": "",
+                "relative_path": row["relative_path"],
                 "file_size": row["file_size"],
                 "modified_at": row["modified_at"],
                 "scan_status": "ok",
@@ -264,29 +310,12 @@ def build_candidates_from_file_stats(
         if progress_callback is not None:
             progress_callback("discover", count, 0)
 
-    def discover_zipmods_with_stats() -> list[tuple[Path, os.stat_result]]:
-        paths: list[tuple[Path, os.stat_result]] = []
-        pending = [mods_dir]
-        while pending:
-            directory = pending.pop()
-            try:
-                entries = list(os.scandir(directory))
-            except OSError:
-                continue
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(Path(entry.path))
-                    elif entry.name.casefold().endswith(".zipmod"):
-                        paths.append((Path(entry.path), entry.stat(follow_symlinks=False)))
-                        report_discovered(len(paths))
-                except OSError:
-                    continue
-        return sorted(paths, key=lambda item: item[0].as_posix().casefold())
-
-    zipmod_entries = discover_zipmods_with_stats()
-    zipmod_paths = [path for path, _stat in zipmod_entries]
-    total = len(zipmod_paths)
+    zipmod_entries = []
+    for entry in iter_zipmod_file_stats(roots):
+        zipmod_entries.append(entry)
+        report_discovered(len(zipmod_entries))
+    zipmod_entries.sort(key=lambda entry: entry[1].as_posix().casefold())
+    total = len(zipmod_entries)
     if progress_callback is not None:
         progress_callback("discover_done", total, total)
 
@@ -304,13 +333,13 @@ def build_candidates_from_file_stats(
         ):
             progress_callback("manifest", completed_manifest_count, total)
 
-    for index, (path, stat) in enumerate(zipmod_entries, start=1):
+    for index, (root, path, stat) in enumerate(zipmod_entries, start=1):
         # ``os.scandir`` already returns absolute paths below the resolved
         # mods root; avoid an extra filesystem-backed Path.resolve() call for
         # every archive during incremental checks.
         resolved_path = Path(os.path.abspath(path))
         modified_at = timestamp_to_utc(stat.st_mtime)
-        relative_path = path.relative_to(mods_dir).as_posix()
+        relative_path = path.relative_to(root).as_posix()
         existing = existing_by_path.get(str(resolved_path))
         can_reuse = (
             not force_full
@@ -329,8 +358,11 @@ def build_candidates_from_file_stats(
                 str(existing["author"] or ""),
                 str(existing["scan_status"] or "ok"),
                 str(existing["scan_error"] or ""),
+                parse_mod_types(existing["mod_types_json"]),
             )
             stats["reused_zipmods"] += 1
+            if relative_path != existing["relative_path"]:
+                changed_paths.add(str(resolved_path))
         else:
             manifest = None
             changed_paths.add(str(resolved_path))
@@ -387,6 +419,8 @@ def assess_database_changes(
     db_path: Path = DEFAULT_DB_PATH,
     auto_change_limit: int = AUTO_REBUILD_MAX_CHANGES,
     auto_change_ratio: float = AUTO_REBUILD_MAX_RATIO,
+    *,
+    auxiliary_mod_dirs: Sequence[Path | str] = (),
 ) -> dict:
     game_dir = Path(game_dir).resolve()
     resolved_db = db_path.resolve()
@@ -398,24 +432,47 @@ def assess_database_changes(
             "recommended_action": "manual_rebuild",
             "reason": "database_missing",
             "changes": {},
+            **database_version_status(),
         }
 
     conn = sqlite3.connect(resolved_db)
     conn.row_factory = sqlite3.Row
     try:
         init_db(conn)
-        zipmod_changes = assess_zipmod_file_changes(conn, game_dir)
+        versions = database_version_status(conn)
+        if versions["requires_full_rebuild"]:
+            return {
+                "ok": True,
+                "exists": True,
+                "needs_rebuild": True,
+                "recommended_action": "manual_full_rebuild",
+                "required_build_mode": "full",
+                "reason": "database_version_mismatch",
+                "changes": {},
+                **versions,
+            }
+        zipmod_changes = assess_zipmod_file_changes(conn, game_dir, auxiliary_mod_dirs)
         card_changes = assess_card_file_changes(conn, game_dir)
         total_changes = zipmod_changes["changed_total"] + card_changes["changed_total"]
         total_current = max(zipmod_changes["current_total"] + card_changes["current_total"], 1)
         ratio = total_changes / total_current
-        needs_rebuild = total_changes > 0
+        indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
+        roots = mod_library_roots(game_dir, auxiliary_mod_dirs)
+        indexed_auxiliary_dirs = tuple(Path(directory) for directory in get_indexed_auxiliary_mod_dirs(conn))
+        scope_changed = (
+            (indexed_game_dir and Path(indexed_game_dir) != game_dir)
+            or indexed_auxiliary_dirs != roots[1:]
+        )
+        card_parser_changed = card_changes["indexed_total"] > 0 and get_database_metadata(
+            conn, CARD_DEPENDENCY_PARSER_VERSION_KEY
+        ) != CARD_DEPENDENCY_PARSER_VERSION
+        needs_rebuild = total_changes > 0 or bool(scope_changed) or card_parser_changed
         recommended_action = "none"
         reason = "up_to_date"
         if needs_rebuild:
             if total_changes <= auto_change_limit and ratio <= auto_change_ratio:
                 recommended_action = "auto_incremental"
-                reason = "small_change"
+                reason = "card_dependency_parser_changed" if card_parser_changed and not total_changes else "small_change"
             else:
                 recommended_action = "manual_rebuild"
                 reason = "large_change"
@@ -427,6 +484,7 @@ def assess_database_changes(
             "reason": reason,
             "total_changes": total_changes,
             "change_ratio": ratio,
+            **versions,
             "thresholds": {
                 "auto_change_limit": auto_change_limit,
                 "auto_change_ratio": auto_change_ratio,
@@ -440,29 +498,13 @@ def assess_database_changes(
         conn.close()
 
 
-def assess_zipmod_file_changes(conn: sqlite3.Connection, game_dir: Path) -> dict[str, int]:
-    current: dict[str, tuple[int, str]] = {}
-    mods_dir = game_dir / "mods"
-    pending = [mods_dir]
-    while pending:
-        directory = pending.pop()
-        try:
-            entries = os.scandir(directory)
-        except OSError:
-            continue
-        with entries:
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        pending.append(entry.path)
-                    elif entry.name.casefold().endswith(".zipmod"):
-                        stat = entry.stat(follow_symlinks=False)
-                        current[os.path.abspath(entry.path)] = (
-                            stat.st_size,
-                            timestamp_to_utc(stat.st_mtime),
-                        )
-                except OSError:
-                    continue
+def assess_zipmod_file_changes(
+    conn: sqlite3.Connection, game_dir: Path, auxiliary_mod_dirs: Sequence[Path | str] = (),
+) -> dict[str, int]:
+    current = {
+        str(path): (stat.st_size, timestamp_to_utc(stat.st_mtime))
+        for _root, path, stat in iter_zipmod_file_stats(mod_library_roots(game_dir, auxiliary_mod_dirs))
+    }
 
     existing = {
         str(row["file_path"]): (int(row["file_size"] or 0), str(row["modified_at"] or ""))
@@ -588,6 +630,8 @@ def prepare_mod_items(
 
     scan_status = ""
     scan_error = ""
+    studio_pngs = {}
+    studio_owners = {}
     try:
         if status_zip is None:
             scan_status = "read_error"
@@ -595,6 +639,10 @@ def prepare_mod_items(
             csv_items = []
         else:
             csv_items = list(iter_open_zip_csv_items(status_zip, candidate.manifest.name))
+            studio_items = [item for item in csv_items if item.item_domain == "studio"]
+            if studio_items:
+                studio_pngs = png_index(status_zip)
+                studio_owners = key_owners((item, candidate.manifest.guid) for item in studio_items)
             unity3d_dependencies, unity3d_compression_counts = inspect_unity3d_dependency_records(
                 game_dir,
                 status_zip,
@@ -626,7 +674,8 @@ def prepare_mod_items(
             seen_keys.add(key)
             try:
                 thumbnail = (
-                    ThumbnailResult("", "not_applicable", "")
+                    extract_studio_thumbnail(item, candidate.manifest.guid, thumbnail_dir,
+                                             studio_pngs, studio_owners, status_zip)
                     if item.item_domain == "studio"
                     else ThumbnailResult("", "ready", "")
                     if is_map_scene_item(item) and not item.thumb_ab
@@ -657,7 +706,13 @@ def prepare_mod_items(
                         provider_index,
                         str(candidate.path),
                     )
-                    if unity3d.status == "in_mod" and thumbnail_error_indicates_unity3d_unreadable(item, thumbnail):
+                    unreadable_status = unreadable_unity3d_dependency_status(
+                        item,
+                        unity3d_dependencies,
+                    )
+                    if unreadable_status is not None:
+                        unity3d = unreadable_status
+                    elif unity3d.status == "in_mod" and thumbnail_error_indicates_unity3d_unreadable(item, thumbnail):
                         unity3d = Unity3dStatus(
                             "error",
                             f"unreadable thumbnail unity3d: abdata/{normalize_zip_path(item.thumb_ab)}: {thumbnail.error}",
@@ -952,12 +1007,20 @@ def build_database(
     progress_callback: Callable[[int, str], None] | None = None,
     mode: str = "incremental",
     worker_count: int | str | None = None,
+    finalize_version: bool = True,
+    *,
+    auxiliary_mod_dirs: Sequence[Path | str] = (),
 ) -> dict[str, object]:
     def report(value: int, message: str) -> None:
         if progress_callback is not None:
             progress_callback(value, message)
 
     game_dir = game_dir.resolve()
+    roots = mod_library_roots(game_dir, auxiliary_mod_dirs)
+    for root in roots[1:]:
+        if not root.is_dir():
+            raise ValueError(f"无法读取附属模组目录：{root}")
+    auxiliary_dirs_json = json.dumps([str(root) for root in roots[1:]], ensure_ascii=False)
     db_path = db_path.resolve()
     thumbnail_dir = thumbnail_dir.resolve()
     build_started_at = perf_counter()
@@ -969,6 +1032,20 @@ def build_database(
     conn.row_factory = sqlite3.Row
     try:
         init_db(conn)
+        indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
+        game_dir_changed = bool(indexed_game_dir and Path(indexed_game_dir) != game_dir)
+        indexed_auxiliary_dirs = tuple(Path(directory) for directory in get_indexed_auxiliary_mod_dirs(conn))
+        auxiliary_dirs_changed = indexed_auxiliary_dirs != roots[1:]
+        versions = database_version_status(conn)
+        requested_mode = str(mode or "incremental").lower()
+        force_full = requested_mode == "full" or versions["requires_full_rebuild"]
+        mode = "full" if force_full else "incremental"
+        if force_full:
+            # A failed or interrupted full build must remain eligible for retry.
+            with conn:
+                set_database_metadata(conn, "database_version", "")
+        if versions["requires_full_rebuild"]:
+            report(0, "数据库与构建器版本不一致，执行全量重建")
         now = utc_now()
         stats_started_at = now
         thumbnail_profile_run_id = uuid.uuid4().hex
@@ -984,7 +1061,6 @@ def build_database(
                 "profile_schema": 2,
             }
         )
-        force_full = str(mode or "incremental").lower() == "full"
         actual_worker_count = choose_build_worker_count(worker_count)
         report(1, "Scanning original game resource lists")
         builtin_started_at = perf_counter()
@@ -1000,7 +1076,7 @@ def build_database(
             (perf_counter() - builtin_started_at) * 1000,
             2,
         )
-        report(SCAN_PROGRESS, "Scanning mods/**/*.zipmod")
+        report(SCAN_PROGRESS, "Scanning zipmod directories")
         zipmod_scan_started_at = perf_counter()
         existing_primary_paths = {
             str(row["guid"]): str(row["file_path"])
@@ -1038,6 +1114,7 @@ def build_database(
             force_full,
             report_scan_progress,
             worker_count=actual_worker_count,
+            auxiliary_mod_dirs=auxiliary_mod_dirs,
         )
         report(FOUND_PROGRESS, f"Found {len(candidates)} zipmod files")
         grouped, invalid = group_valid_candidates(candidates)
@@ -1109,6 +1186,7 @@ def build_database(
             guid
             for guid, primary in primary_by_guid.items()
             if force_full
+            or game_dir_changed
             or str(primary.path) in changed_paths
             or guid in primary_changed_guids
             or guid in provider_affected_guids
@@ -1124,6 +1202,12 @@ def build_database(
             replaced_item_guids | removed_guids | previous_guids_for_changed_paths
         )
         stats = {
+            "mode": mode,
+            "requested_mode": requested_mode,
+            "previous_database_version": versions["database_version"],
+            "builder_version": DATABASE_BUILDER_VERSION,
+            "database_version": versions["database_version"] if not force_full else "",
+            "rebuild_reason": "database_version_mismatch" if versions["requires_full_rebuild"] else "",
             "zipmod_files": len(candidates),
             "invalid_zipmods": len(invalid),
             "primary_zipmods": 0,
@@ -1217,13 +1301,18 @@ def build_database(
 
         no_database_changes = (
             not force_full
+            and not game_dir_changed
+            and not auxiliary_dirs_changed
             and not changed_paths
             and not provider_index_changed
             and not invalid
+            and not removed_guids
         )
         if no_database_changes:
             with conn:
                 set_database_metadata(conn, "last_built_at", now)
+                set_database_metadata(conn, MOD_INDEX_GAME_DIR, str(game_dir))
+                set_database_metadata(conn, MOD_INDEX_AUXILIARY_DIRS, auxiliary_dirs_json)
             stats["primary_zipmods"] = len(primary_by_guid)
             stats["duplicate_zipmods"] = int(
                 conn.execute("SELECT COUNT(*) FROM duplicate_zipmods").fetchone()[0]
@@ -1238,6 +1327,12 @@ def build_database(
             )
             stats["database_write_skipped"] = True
             phase_timings["database_write_ms"] = 0.0
+            report(FINALIZE_PROGRESS, "Comparing mod GUIDs with remote catalog")
+            visibility_started_at = perf_counter()
+            stats["remote_visibility"] = refresh_zipmod_visibility(conn)
+            phase_timings["remote_visibility_ms"] = round(
+                (perf_counter() - visibility_started_at) * 1000, 2
+            )
             stats["timings"] = {
                 **phase_timings,
                 "mod_database_total_ms": round((perf_counter() - build_started_at) * 1000, 2),
@@ -1320,10 +1415,18 @@ def build_database(
                 conn.execute("SELECT COUNT(DISTINCT guid) FROM duplicate_zipmods").fetchone()[0]
             )
             set_database_metadata(conn, "last_built_at", now)
+            set_database_metadata(conn, MOD_INDEX_GAME_DIR, str(game_dir))
+            set_database_metadata(conn, MOD_INDEX_AUXILIARY_DIRS, auxiliary_dirs_json)
             report(FINALIZE_PROGRESS, "Finalizing database records")
         phase_timings["database_write_ms"] = round(
             (perf_counter() - database_write_started_at) * 1000,
             2,
+        )
+        report(FINALIZE_PROGRESS, "Comparing mod GUIDs with remote catalog")
+        visibility_started_at = perf_counter()
+        stats["remote_visibility"] = refresh_zipmod_visibility(conn)
+        phase_timings["remote_visibility_ms"] = round(
+            (perf_counter() - visibility_started_at) * 1000, 2
         )
         stats["timings"] = {
             **phase_timings,
@@ -1342,7 +1445,180 @@ def build_database(
             }
         )
         report(100, "Database rebuild completed")
+        if force_full and finalize_version:
+            with conn:
+                set_database_metadata(conn, "database_version", DATABASE_BUILDER_VERSION)
+            stats["database_version"] = DATABASE_BUILDER_VERSION
         return stats
+    finally:
+        conn.close()
+
+
+def index_imported_zipmods(
+    game_dir: Path,
+    db_path: Path,
+    thumbnail_dir: Path,
+    zipmod_paths: Iterable[Path],
+    progress_callback: Callable[[int, str], None] | None = None,
+    worker_count: int | str | None = None,
+    affected_mod_guids: Iterable[str] = (),
+    *,
+    auxiliary_mod_dirs: Sequence[Path | str] = (),
+) -> dict[str, object]:
+    """Update imported GUID groups and their resource consumers without a library scan.
+
+    Pass the same paths/GUIDs after duplicate decisions to remove retired provider
+    entries. Unchanged primaries retain their items, IDs and thumbnail results.
+    Like single-mod indexing, this never upgrades the database content version.
+    """
+    started_at = perf_counter()
+    game_dir = game_dir.resolve()
+    db_path = db_path.resolve()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    thumbnail_dir = thumbnail_dir.resolve()
+    roots = mod_library_roots(game_dir, auxiliary_mod_dirs)
+    thumbnail_dir.mkdir(parents=True, exist_ok=True)
+
+    def report(value: int, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(value, message)
+
+    def read_candidate(path: Path) -> ZipmodCandidate | None:
+        path = path.resolve()
+        root = next((root for root in roots if root in path.parents), None)
+        if root is None or not path.is_file():
+            return None
+        stat = path.stat()
+        return ZipmodCandidate(
+            read_manifest(path), path, path.relative_to(root).as_posix(),
+            stat.st_size, timestamp_to_utc(stat.st_mtime)
+        )
+
+    candidates_by_path: dict[str, ZipmodCandidate] = {}
+    scope_paths = {str(Path(path).resolve()) for path in zipmod_paths}
+    guids = set(affected_mod_guids)
+    for path in sorted(scope_paths):
+        if not any(root in Path(path).parents for root in roots):
+            raise ValueError(f"zipmod is outside the configured mod directories: {path}")
+        candidate = read_candidate(Path(path))
+        if candidate is not None:
+            if not candidate.manifest.guid:
+                raise ValueError(f"Cannot index imported zipmod without a GUID: {path}")
+            candidates_by_path[path] = candidate
+            guids.add(candidate.manifest.guid)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        init_db(conn)
+        existing_by_guid: dict[str, sqlite3.Row] = {}
+        # Only read installed archives belonging to an imported GUID. In particular,
+        # an unchanged primary must remain primary until the safe comparison runs.
+        for guid in sorted(guids):
+            row = conn.execute("SELECT * FROM zipmods WHERE guid = ?", (guid,)).fetchone()
+            if row is not None:
+                existing_by_guid[guid] = row
+            group_paths = {
+                str(row["file_path"]) for row in conn.execute(
+                    "SELECT file_path FROM zipmods WHERE guid = ? "
+                    "UNION SELECT file_path FROM duplicate_zipmods WHERE guid = ?",
+                    (guid, guid),
+                )
+            }
+            scope_paths.update(
+                str(row[0]) for row in conn.execute(
+                    "SELECT zipmod_path FROM unity3d_provider_archives WHERE guid = ?", (guid,)
+                )
+            )
+            scope_paths.update(group_paths)
+            for path in group_paths - candidates_by_path.keys():
+                candidate = read_candidate(Path(path))
+                if candidate is not None and candidate.manifest.guid == guid:
+                    candidates_by_path[str(candidate.path)] = candidate
+
+        grouped, _invalid = group_valid_candidates(candidates_by_path.values())
+        existing_paths = {guid: str(row["file_path"]) for guid, row in existing_by_guid.items()}
+        primaries = {guid: choose_primary(group, existing_paths) for guid, group in grouped.items()}
+        now = utc_now()
+        report(5, f"Updating resource providers for {len(grouped)} imported GUID(s)")
+        with conn:
+            providers, _changed, resource_keys = refresh_unity3d_provider_index(
+                conn, candidates_by_path.values(), now, scope_paths=scope_paths
+            )
+
+        provider_affected: set[str] = set()
+        if resource_keys:
+            for row in conn.execute(
+                "SELECT DISTINCT zipmod_guid, main_manifest, main_ab, tex_ab, thumb_ab "
+                "FROM mod_items WHERE parse_status = 'ok'"
+            ):
+                references = (
+                    normalize_abdata_path(str(row["main_manifest"] or ""), str(row["main_ab"] or "")),
+                    normalize_abdata_path("abdata", str(row["tex_ab"] or "")),
+                    normalize_abdata_path("abdata", str(row["thumb_ab"] or "")),
+                )
+                if any(
+                    unity3d_provider_lookup_keys(reference) & resource_keys
+                    for reference in references if reference
+                ):
+                    provider_affected.add(str(row["zipmod_guid"]))
+        for guid in provider_affected - primaries.keys():
+            row = conn.execute(
+                "SELECT * FROM zipmods WHERE guid = ? AND scan_status != 'stale'", (guid,)
+            ).fetchone()
+            if row is not None:
+                candidate = read_candidate(Path(row["file_path"]))
+                if candidate is not None and candidate.manifest.guid == guid:
+                    primaries[guid] = candidate
+                    existing_by_guid[guid] = row
+
+        to_prepare: list[ZipmodCandidate] = []
+        for guid, primary in primaries.items():
+            previous = existing_by_guid.get(guid)
+            if (
+                previous is None or previous["scan_status"] == "stale"
+                or str(previous["file_path"]) != str(primary.path)
+                or int(previous["file_size"] or 0) != primary.file_size
+                or str(previous["modified_at"] or "") != primary.modified_at
+                or guid in provider_affected
+            ):
+                to_prepare.append(primary)
+        prepared_by_guid: dict[str, PreparedZipmodItems] = {}
+        workers = choose_build_worker_count(worker_count)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(prepare_mod_items_for_build, game_dir, candidate, thumbnail_dir, providers): candidate
+                for candidate in to_prepare
+            }
+            for completed, future in enumerate(as_completed(futures), start=1):
+                candidate = futures[future]
+                prepared_by_guid[candidate.manifest.guid] = future.result()
+                report(10 + round(completed / len(futures) * 75),
+                       f"Prepared {completed}/{len(futures)} affected zipmods")
+
+        with conn:
+            for guid, primary in primaries.items():
+                zipmod_id = upsert_zipmod(conn, primary, now)
+                prepared = prepared_by_guid.get(guid)
+                if prepared is not None:
+                    replace_mod_items(conn, zipmod_id, primary, prepared, now)
+                if guid in grouped:
+                    replace_duplicate_records(
+                        conn, zipmod_id, guid,
+                        [candidate for candidate in grouped[guid] if candidate.path != primary.path], now,
+                    )
+            set_database_metadata(conn, "last_built_at", now)
+        for guid in grouped:
+            row = conn.execute("SELECT id FROM zipmods WHERE guid = ?", (guid,)).fetchone()
+            refresh_zipmod_visibility(conn, zipmod_id=int(row[0]))
+        report(100, f"Updated {len(prepared_by_guid)} affected zipmods; kept other library records")
+        return {
+            "mode": "targeted",
+            "scanned_zipmods": len(candidates_by_path),
+            "prepared_zipmods": len(prepared_by_guid),
+            "affected_mod_guids": sorted(prepared_by_guid),
+            "timings": {"mod_database_total_ms": round((perf_counter() - started_at) * 1000, 2)},
+        }
     finally:
         conn.close()
 
@@ -1426,6 +1702,8 @@ def index_single_zipmod(
                 ).fetchone()[0]
             )
             set_database_metadata(conn, "last_built_at", now)
+        report(95, "Comparing target mod GUID with remote catalog")
+        remote_visibility = refresh_zipmod_visibility(conn, zipmod_id=zipmod_id)
         report(100, f"Indexed target zipmod: {zipmod_path.name}")
         return {
             "zipmod_path": str(zipmod_path),
@@ -1436,6 +1714,7 @@ def index_single_zipmod(
             "duplicate_items": duplicate_items,
             "affected_mod_guids": [candidate.manifest.guid],
             "scanned_zipmods": 1,
+            "remote_visibility": remote_visibility,
         }
     finally:
         conn.close()

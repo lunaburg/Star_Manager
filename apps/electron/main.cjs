@@ -8,8 +8,14 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { terminateProcessTree } = require("./backend-process.cjs");
-const { fetchBackendRequest } = require("./backend-request.cjs");
+const { createUnityPreview } = require("./unity-preview.cjs");
+const { createRuntimeLog } = require("./runtime-log.cjs");
+const { initialWindowBounds, watchWindowWorkArea } = require("./window-bounds.cjs");
+const { createAppUpdate, createMaintenanceGate, createUpdatePreferences } = require("./app-update.cjs");
+const { isInstalled, resolveRuntimeDirectory, prepareRuntimeDirectory, validateLegacyRuntime, importLegacyRuntime } = require("./runtime-data.cjs");
+const { fetchBackendRequest, createItemRequestRegistry } = require("./backend-request.cjs");
 const { createWallpaperFileResponse } = require("./wallpaper-protocol.cjs");
+const { normalizeFontSettings, importFontFile, readFontFile, listSystemFonts } = require("./interface-font.cjs");
 const { downloadRemoteCharacterCard, remoteCharacterFileName } = require("./remote-character-download.cjs");
 const {
   STANDARD_RESOLUTIONS,
@@ -26,7 +32,7 @@ const {
 const rendererUrl = process.env.ELECTRON_RENDERER_URL || "";
 const isDev = Boolean(rendererUrl);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
-const expectedBackendRevision = "sims4-workbench-tpose-mesh-v2-unity3d-preprocess-v1-game-item-probe-v2-hair-slots-card-load-v1-unity3d-export-v1-trash-v2-card-single-delete-v1-scene-remote-completion-v1-pending-delete-v1";
+const expectedBackendRevision = "sims4-workbench-tpose-mesh-v2-unity3d-preprocess-v1-game-item-probe-v2-hair-slots-card-load-v1-map-replace-v1-unity3d-export-v1-trash-v2-card-single-delete-v1-scene-remote-completion-v1-weighted-database-progress-v1-pending-delete-v1-import-perf-v1-auto-update-v1-unity-preview-v3";
 const disableGpu = process.env.STAR_MANAGER_DISABLE_GPU === "1";
 if (disableGpu) {
   app.disableHardwareAcceleration();
@@ -41,7 +47,22 @@ let backendStartedByApp = false;
 let backendStopRequested = false;
 let backendShutdownPromise = null;
 let appShutdownStarted = false;
+let runtimeLog = null;
 const windowReadiness = new WeakMap();
+const maintenanceGate = createMaintenanceGate();
+let appUpdate = null;
+let startupUpdateTimer = null;
+let updateRecovery = null;
+let updateStoppedBackend = false;
+
+// Keep every renderer IPC operation behind one admission gate. Reads through
+// the backend have their own gate, including lazy thumbnail generation.
+function handleDesktopRequest(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => maintenanceGate.run(
+    () => handler(event, ...args), channel !== "backend:request"
+      || !["GET", "HEAD", "OPTIONS"].includes(String(args[1]?.method || "GET").toUpperCase())
+  ));
+}
 const gameExecutables = {
   game: "HoneySelect2.exe",
   studio: "StudioNEOV2.exe",
@@ -303,8 +324,23 @@ function settingsReadPath() {
   return legacyPath && fs.existsSync(legacyPath) ? legacyPath : canonicalPath;
 }
 
+function normalizeAuxiliaryModDirs(settings) {
+  const directories = Array.isArray(settings.auxiliaryModDirs)
+    ? settings.auxiliaryModDirs
+    : [settings.auxiliaryModDir];
+  const uniquePaths = new Map();
+  for (const directory of directories) {
+    if (typeof directory !== "string" || !directory.trim()) continue;
+    const value = directory.trim();
+    const resolved = path.resolve(value);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (!uniquePaths.has(key)) uniquePaths.set(key, value);
+  }
+  return [...uniquePaths.values()];
+}
+
 function normalizeSettings(settings = {}) {
-  const allowedStartupViews = new Set(["start", "overview", "characters", "mods", "workbench", "plugins", "logs", "settings"]);
+  const allowedStartupViews = new Set(["start", "overview", "characters", "mods", "workbench", "plugins", "settings"]);
   const allowedFavoriteCardThemes = new Set(["gold", "neon", "sakura", "obsidian"]);
   const allowedPortablePackageTypes = ["face", "hair", "body", "clothes", "accessory"];
   const allowedCharacterCardLoadOptions = ["face", "body", "hair", "clothes", "accessory", "parameter"];
@@ -350,6 +386,7 @@ function normalizeSettings(settings = {}) {
     : [];
   return {
     gameDir: String(settings.gameDir || ""),
+    auxiliaryModDirs: normalizeAuxiliaryModDirs(settings),
     inputDir: String(settings.inputDir || ""),
     outputDir: String(settings.outputDir || ""),
     directoryShortcuts,
@@ -372,6 +409,8 @@ function normalizeSettings(settings = {}) {
     databaseWorkerLimit: databaseWorkerCapacity.workerLimit,
     databaseLogicalProcessorCount: databaseWorkerCapacity.logicalProcessorCount,
     wallpaperPath: String(settings.wallpaperPath || "").trim(),
+    startCoverPath: String(settings.startCoverPath || "").trim(),
+    ...normalizeFontSettings(settings),
     wallpaperType: ["image", "video"].includes(String(settings.wallpaperType || ""))
       ? String(settings.wallpaperType)
       : "",
@@ -484,6 +523,7 @@ function getStartupWallpaperSettings() {
   const result = loadSettingsFile();
   const settings = result?.settings || normalizeSettings();
   return {
+    ...normalizeFontSettings(settings),
     wallpaperPath: String(settings.wallpaperPath || "").trim(),
     wallpaperType: ["image", "video"].includes(String(settings.wallpaperType || ""))
       ? String(settings.wallpaperType)
@@ -492,12 +532,116 @@ function getStartupWallpaperSettings() {
   };
 }
 
+const unityPreview = createUnityPreview({
+  getPlayer: () => app.isPackaged
+    ? path.join(process.resourcesPath, "unity-preview/StarManager.Unity6Preview.exe")
+    : path.join(__dirname, "../build/unity6-preview-builtin/StarManager.Unity6Preview.exe"),
+  getRuntime: runtimeDir,
+  prepare: (itemId) => fetchBackend(`/mods/items/${itemId}/unity-preview`, { method: "POST", body: {} })
+});
+handleDesktopRequest("unity-preview:prewarm", (event) => unityPreview.prewarm(event.sender.id));
+handleDesktopRequest("unity-preview:open", (event, clientId, itemId) => unityPreview.open(event.sender.id, clientId, itemId));
+handleDesktopRequest("unity-preview:command", (event, sessionId, command) => unityPreview.command(event.sender.id, sessionId, command));
+ipcMain.handle("unity-preview:close", (event, clientId) => unityPreview.close(event.sender.id, clientId));
+app.on("web-contents-created", (_event, contents) => {
+  const owner = contents.id;
+  contents.once("destroyed", () => { void unityPreview.closeOwner(owner); });
+  contents.on("render-process-gone", () => { void unityPreview.closeOwner(owner); });
+});
+
 function runtimeDir() {
-  if (app.isPackaged) {
-    return path.join(path.dirname(app.getPath("exe")), "runtime");
-  }
-  return path.join(__dirname, "../backend/runtime");
+  return resolveRuntimeDirectory({
+    packaged: app.isPackaged,
+    executable: app.getPath("exe"),
+    developmentRoot: path.join(__dirname, "../backend/runtime")
+  });
 }
+
+async function prepareForUpdate() {
+  maintenanceGate.lock();
+  try {
+    if (!backendStartedByApp) throw new Error("当前使用外部后端，请关闭应用后手动更新");
+    const result = await fetchBackend("/app/prepare-update", { method: "POST", body: {}, signal: AbortSignal.timeout(8000) });
+    if (!result?.ok) throw new Error(result?.error || "无法确认后台任务状态，请稍后重试");
+    updateStoppedBackend = true;
+    await unityPreview.stopAll();
+    await shutdownBackend("install application update");
+    if (await isPortInUse(backendPort)) throw new Error("后端尚未退出，请关闭应用后重试");
+  } catch (error) {
+    await recoverAfterUpdateFailure();
+    throw error;
+  }
+}
+
+async function recoverAfterUpdateFailure() {
+  if (updateRecovery) return updateRecovery;
+  updateRecovery = (async () => {
+    try {
+      if (updateStoppedBackend) {
+        backendShutdownPromise = null;
+        backendStopRequested = false;
+        await startPythonBackend();
+      }
+      await fetchBackend("/app/cancel-update", { method: "POST", body: {}, signal: AbortSignal.timeout(3000) });
+    } catch (error) {
+      console.error(`[update] backend recovery failed: ${error.message}`);
+    } finally {
+      updateStoppedBackend = false;
+      maintenanceGate.unlock();
+    }
+  })();
+  try { await updateRecovery; } finally { updateRecovery = null; }
+}
+
+function initializeAppUpdates() {
+  const executable = app.getPath("exe");
+  const enabled = process.platform === "win32" && app.isPackaged && isInstalled(executable);
+  const preferences = createUpdatePreferences(path.join(path.dirname(settingsPath()), "update-preferences.json"));
+  appUpdate = createAppUpdate({
+    updater: enabled ? require("electron-updater").autoUpdater : null,
+    installDirectory: path.dirname(executable),
+    enabled, currentVersion: app.getVersion(), prepareInstall: prepareForUpdate,
+    recoverInstall: recoverAfterUpdateFailure,
+    ignoredVersions: preferences.load(), persistIgnoredVersions: versions => preferences.save(versions),
+    notify: (state) => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send("app-update:state", state);
+      }
+    }
+  });
+}
+
+ipcMain.handle("app-update:state", () => appUpdate?.snapshot() || { enabled: false, status: "disabled", currentVersion: app.getVersion() });
+for (const action of ["check", "download", "install", "ignore"]) {
+  ipcMain.handle(`app-update:${action}`, () => appUpdate?.[action]() || { ok: false, error: "更新服务尚未就绪" });
+}
+ipcMain.handle("app-update:runtime", () => ({
+  path: runtimeDir(), canImport: app.isPackaged && isInstalled(app.getPath("exe"))
+}));
+ipcMain.handle("app-update:import-runtime", async () => {
+  if (!app.isPackaged || !isInstalled(app.getPath("exe"))) return { ok: false, error: "请使用安装版导入数据" };
+  let stopped = false;
+  try {
+    const selection = await dialog.showOpenDialog({ title: "选择旧版 Star_Manager 目录（请先退出旧版）", properties: ["openDirectory"] });
+    if (selection.canceled) return { ok: true, canceled: true };
+    const selected = selection.filePaths[0];
+    const source = validateLegacyRuntime(fs.existsSync(path.join(selected, "star_manager.sqlite")) ? selected : path.join(selected, "runtime"), runtimeDir());
+    const confirmation = await dialog.showMessageBox({
+      type: "question", title: "导入旧版数据", message: "导入后立即重启应用？",
+      detail: "请先退出旧版应用。当前数据会保留为备份，旧版源文件会保留。", buttons: ["取消", "导入并重启"], defaultId: 0, cancelId: 0
+    });
+    if (confirmation.response !== 1) return { ok: true, canceled: true };
+    await prepareForUpdate();
+    stopped = true;
+    importLegacyRuntime(source, runtimeDir());
+    app.relaunch();
+    app.quit();
+    return { ok: true };
+  } catch (error) {
+    if (stopped) await recoverAfterUpdateFailure();
+    return { ok: false, error: error.message };
+  }
+});
 
 function clearModelPreviewCache() {
   const cacheDir = path.join(runtimeDir(), "model_previews");
@@ -514,11 +658,9 @@ function createWindow() {
   process.env.STAR_MANAGER_BACKEND_BASE_URL = `http://127.0.0.1:${backendPort}`;
   const nativeSurfaceColor = "#ffffff";
   const transparentTitleBarColor = "rgba(0, 0, 0, 0)";
+  const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const window = new BrowserWindow({
-    width: 1420,
-    height: 900,
-    minWidth: 1180,
-    minHeight: 780,
+    ...initialWindowBounds(workArea),
     title: "Star_Manager",
     icon: path.join(__dirname, "../build-resources/app-icon.png"),
     // Keep the native surface opaque while the renderer and external wallpaper
@@ -539,6 +681,10 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false
     }
+  });
+  watchWindowWorkArea(window, screen);
+  window.webContents.on("console-message", (event) => {
+    runtimeLog?.write(event.message, "renderer", event.level);
   });
   const readiness = {
     nativeReady: false,
@@ -564,9 +710,6 @@ function createWindow() {
   const logPageLoadStep = (step, origin = "renderer", detail = "") => {
     const message = `[startup] ${origin} ${step} at ${formatDurationMs(hrtimeMs(pageLoadStart))}${detail ? ` ${detail}` : ""}`;
     console.log(message);
-    if (["ready-to-show", "renderer-ready", "first-screen-shown"].includes(step) && !window.isDestroyed()) {
-      window.webContents.send("startup:log", { message });
-    }
   };
   readiness.logPageLoadStep = logPageLoadStep;
   window.webContents.once("did-start-loading", () => {
@@ -645,7 +788,7 @@ async function startPythonBackend() {
     ? []
     : pythonExecutable
     ? [backendEntry]
-    : ["run", "-n", process.env.STAR_MANAGER_CONDA_ENV || "mm_env", "python", backendEntry];
+    : ["run", "--no-capture-output", "-n", process.env.STAR_MANAGER_CONDA_ENV || "mm_env", "python", backendEntry];
 
   console.log(`[backend] starting: ${command} ${args.join(" ")}`);
   const spawnStart = process.hrtime.bigint();
@@ -653,13 +796,17 @@ async function startPythonBackend() {
     cwd: backendExecutable ? path.dirname(backendExecutable) : backendRoot,
     env: {
       ...process.env,
+      PYTHONUNBUFFERED: "1",
+      PYTHONIOENCODING: "utf-8",
       STAR_MANAGER_PARENT_PID: String(process.pid),
       STAR_MANAGER_RUNTIME_DIR: runtimeDir(),
       STAR_MANAGER_BACKEND_PORT: backendPort
     },
-    stdio: "inherit",
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true
   });
+  runtimeLog?.captureStream(backendProcess.stdout, "info");
+  runtimeLog?.captureStream(backendProcess.stderr, "stderr");
   backendStartedByApp = true;
   logStartupStep("spawn backend process", spawnStart, `(pid=${backendProcess.pid || "unknown"}, port=${backendPort})`);
 
@@ -972,7 +1119,8 @@ async function fetchBackend(route, options = {}) {
       "content-type": "application/json",
       ...(options.headers || {})
     },
-    body: options.body ? JSON.stringify(options.body) : undefined
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    signal: options.signal
   };
   return fetchBackendRequest(url, fetchOptions);
 }
@@ -3083,15 +3231,17 @@ function createWorkbenchProject(payload = {}) {
   }
 }
 
-ipcMain.handle("dialog:selectDirectory", async (_event, title) => {
+handleDesktopRequest("dialog:selectDirectory", async (_event, title, defaultPath, multiple = false) => {
   const result = await dialog.showOpenDialog({
     title,
-    properties: ["openDirectory"]
+    defaultPath: typeof defaultPath === "string" && defaultPath.trim() ? defaultPath : undefined,
+    properties: multiple ? ["openDirectory", "multiSelections"] : ["openDirectory"]
   });
+  if (multiple) return result.canceled ? [] : result.filePaths;
   return result.canceled ? "" : result.filePaths[0];
 });
 
-ipcMain.handle("dialog:selectPackageFile", async (_event, title) => {
+handleDesktopRequest("dialog:selectPackageFile", async (_event, title) => {
   const result = await dialog.showOpenDialog({
     title,
     properties: ["openFile"],
@@ -3102,7 +3252,7 @@ ipcMain.handle("dialog:selectPackageFile", async (_event, title) => {
   return result.canceled ? "" : result.filePaths[0];
 });
 
-ipcMain.handle("dialog:selectUnity3dFile", async (_event, title) => {
+handleDesktopRequest("dialog:selectUnity3dFile", async (_event, title) => {
   const result = await dialog.showOpenDialog({
     title,
     properties: ["openFile"],
@@ -3113,7 +3263,7 @@ ipcMain.handle("dialog:selectUnity3dFile", async (_event, title) => {
   return result.canceled ? "" : result.filePaths[0];
 });
 
-ipcMain.handle("dialog:saveUnity3dFile", async (_event, title, defaultName) => {
+handleDesktopRequest("dialog:saveUnity3dFile", async (_event, title, defaultName) => {
   const rawName = String(defaultName || "export.unity3d").trim();
   const safeName = rawName
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
@@ -3132,7 +3282,7 @@ ipcMain.handle("dialog:saveUnity3dFile", async (_event, title, defaultName) => {
     : `${result.filePath}.unity3d`;
 });
 
-ipcMain.handle("dialog:selectImageFile", async (_event, title, defaultPath) => {
+handleDesktopRequest("dialog:selectImageFile", async (_event, title, defaultPath) => {
   const resolvedDefaultPath = defaultPath ? path.resolve(String(defaultPath)) : undefined;
   const result = await dialog.showOpenDialog({
     title,
@@ -3149,7 +3299,7 @@ ipcMain.handle("dialog:selectImageFile", async (_event, title, defaultPath) => {
   return result.canceled ? "" : result.filePaths[0];
 });
 
-ipcMain.handle("dialog:selectWallpaperFile", async (_event, title, defaultPath) => {
+handleDesktopRequest("dialog:selectWallpaperFile", async (_event, title, defaultPath) => {
   const resolvedDefaultPath = defaultPath ? path.resolve(String(defaultPath)) : undefined;
   const result = await dialog.showOpenDialog({
     title: title || "选择应用壁纸",
@@ -3174,7 +3324,7 @@ ipcMain.handle("dialog:selectWallpaperFile", async (_event, title, defaultPath) 
   };
 });
 
-ipcMain.handle("wallpaper:readImage", async (_event, filePath) => {
+handleDesktopRequest("wallpaper:readImage", async (_event, filePath) => {
   const target = path.resolve(String(filePath || ""));
   const extension = path.extname(target).toLowerCase();
   const mimeTypes = {
@@ -3197,7 +3347,7 @@ ipcMain.handle("wallpaper:readImage", async (_event, filePath) => {
   }
 });
 
-ipcMain.handle("dialog:selectImageForCrop", async (_event, title) => {
+handleDesktopRequest("dialog:selectImageForCrop", async (_event, title) => {
   const result = await dialog.showOpenDialog({
     title,
     properties: ["openFile"],
@@ -3233,7 +3383,7 @@ ipcMain.handle("dialog:selectImageForCrop", async (_event, title) => {
   }
 });
 
-ipcMain.handle("dialog:selectBlenderExecutable", async (_event, title) => {
+handleDesktopRequest("dialog:selectBlenderExecutable", async (_event, title) => {
   const result = await dialog.showOpenDialog({
     title,
     properties: ["openFile"],
@@ -3244,7 +3394,7 @@ ipcMain.handle("dialog:selectBlenderExecutable", async (_event, title) => {
   return result.canceled ? "" : result.filePaths[0];
 });
 
-ipcMain.handle("dialog:selectWorkbenchFbx", async (_event, payload = {}) => {
+handleDesktopRequest("dialog:selectWorkbenchFbx", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const result = await dialog.showOpenDialog({
@@ -3267,7 +3417,7 @@ ipcMain.handle("dialog:selectWorkbenchFbx", async (_event, payload = {}) => {
   }
 });
 
-ipcMain.handle("dialog:selectFbxReference", async (_event, payload = {}) => {
+handleDesktopRequest("dialog:selectFbxReference", async (_event, payload = {}) => {
   try {
     const defaultPath = path.resolve(String(payload.defaultPath || ""));
     const result = await dialog.showOpenDialog({
@@ -3293,7 +3443,7 @@ ipcMain.handle("dialog:selectFbxReference", async (_event, payload = {}) => {
   }
 });
 
-ipcMain.handle("dialog:selectSb3UtilityExecutable", async (_event, title) => {
+handleDesktopRequest("dialog:selectSb3UtilityExecutable", async (_event, title) => {
   const result = await dialog.showOpenDialog({
     title,
     properties: ["openFile"],
@@ -3312,7 +3462,7 @@ ipcMain.handle("dialog:selectSb3UtilityExecutable", async (_event, title) => {
   return selectedPath;
 });
 
-ipcMain.handle("dialog:promptText", async (_event, title, message, defaultValue = "") => {
+handleDesktopRequest("dialog:promptText", async (_event, title, message, defaultValue = "") => {
   const window = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
   if (!window) {
     return "";
@@ -3329,11 +3479,21 @@ ipcMain.handle("dialog:promptText", async (_event, title, message, defaultValue 
   return result.response === 1 ? String(defaultValue || "").trim() : "";
 });
 
-ipcMain.handle("backend:request", async (_event, route, options = {}) => {
-  return fetchBackend(route, options);
+const itemRequestRegistry = createItemRequestRegistry(fetchBackend);
+const itemRequestOwners = new WeakSet();
+handleDesktopRequest("backend:request", async (event, route, options = {}) => {
+  if (!itemRequestOwners.has(event.sender)) {
+    itemRequestOwners.add(event.sender);
+    const owner = event.sender.id;
+    event.sender.once("destroyed", () => itemRequestRegistry.clear(owner));
+  }
+  return itemRequestRegistry.run(event.sender.id, route, options);
+});
+ipcMain.on("backend:cancelRequest", (event, requestId) => {
+  itemRequestRegistry.cancel(event.sender.id, requestId);
 });
 
-ipcMain.handle("remote:characterPage", async (_event, pageUrl) => {
+handleDesktopRequest("remote:characterPage", async (_event, pageUrl) => {
   try {
     return await loadRemoteCharacterPage(pageUrl);
   } catch (error) {
@@ -3341,7 +3501,7 @@ ipcMain.handle("remote:characterPage", async (_event, pageUrl) => {
   }
 });
 
-ipcMain.handle("remote:downloadCharacterCard", async (event, payload = {}) => {
+handleDesktopRequest("remote:downloadCharacterCard", async (event, payload = {}) => {
   try {
     const cardId = payload?.id;
     const cardType = payload?.cardType || "AI";
@@ -3375,20 +3535,20 @@ ipcMain.handle("remote:downloadCharacterCard", async (event, payload = {}) => {
   }
 });
 
-ipcMain.handle("workbench:createProject", async (_event, payload = {}) => createWorkbenchProject(payload));
-ipcMain.handle("workbench:deleteProject", async (_event, payload = {}) => deleteWorkbenchProject(payload));
-ipcMain.handle("sims4:deleteResultDirectory", async (_event, directoryPath) => deleteSims4ResultDirectory(directoryPath));
-ipcMain.handle("workbench:scanProjects", async (_event, workspacePath) => scanWorkbenchProjects(workspacePath));
-ipcMain.handle("workbench:scanItems", async (_event, payload = {}) => scanWorkbenchItems(payload));
-ipcMain.handle("workbench:scanAssetFiles", async (_event, payload = {}) => scanWorkbenchAssetFiles(payload));
-ipcMain.handle("workbench:loadAssetPreview", async (_event, payload = {}) => loadWorkbenchAssetPreview(payload));
-ipcMain.handle("workbench:loadThumbnail", async (_event, payload = {}) => loadWorkbenchThumbnail(payload));
-ipcMain.handle("workbench:saveThumbnail", async (_event, payload = {}) => saveWorkbenchThumbnail(payload));
-ipcMain.handle("workbench:createItem", async (_event, payload = {}) => createWorkbenchItem(payload));
-ipcMain.handle("workbench:deleteItem", async (_event, payload = {}) => deleteWorkbenchItem(payload));
-ipcMain.handle("workbench:scanUnity3d", async (_event, payload = {}) => scanWorkbenchUnity3d(payload));
-ipcMain.handle("workbench:validateMainResource", async (_event, payload = {}) => validateWorkbenchMainResource(payload));
-ipcMain.handle("workbench:previewItem", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:createProject", async (_event, payload = {}) => createWorkbenchProject(payload));
+handleDesktopRequest("workbench:deleteProject", async (_event, payload = {}) => deleteWorkbenchProject(payload));
+handleDesktopRequest("sims4:deleteResultDirectory", async (_event, directoryPath) => deleteSims4ResultDirectory(directoryPath));
+handleDesktopRequest("workbench:scanProjects", async (_event, workspacePath) => scanWorkbenchProjects(workspacePath));
+handleDesktopRequest("workbench:scanItems", async (_event, payload = {}) => scanWorkbenchItems(payload));
+handleDesktopRequest("workbench:scanAssetFiles", async (_event, payload = {}) => scanWorkbenchAssetFiles(payload));
+handleDesktopRequest("workbench:loadAssetPreview", async (_event, payload = {}) => loadWorkbenchAssetPreview(payload));
+handleDesktopRequest("workbench:loadThumbnail", async (_event, payload = {}) => loadWorkbenchThumbnail(payload));
+handleDesktopRequest("workbench:saveThumbnail", async (_event, payload = {}) => saveWorkbenchThumbnail(payload));
+handleDesktopRequest("workbench:createItem", async (_event, payload = {}) => createWorkbenchItem(payload));
+handleDesktopRequest("workbench:deleteItem", async (_event, payload = {}) => deleteWorkbenchItem(payload));
+handleDesktopRequest("workbench:scanUnity3d", async (_event, payload = {}) => scanWorkbenchUnity3d(payload));
+handleDesktopRequest("workbench:validateMainResource", async (_event, payload = {}) => validateWorkbenchMainResource(payload));
+handleDesktopRequest("workbench:previewItem", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const resource = resolveWorkbenchExistingResource(projectPath, payload.mainAB);
@@ -3406,7 +3566,7 @@ ipcMain.handle("workbench:previewItem", async (_event, payload = {}) => {
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:openMainResourceInSb3Utility", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:openMainResourceInSb3Utility", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const resource = resolveWorkbenchExistingResource(projectPath, payload.mainAB);
@@ -3415,7 +3575,7 @@ ipcMain.handle("workbench:openMainResourceInSb3Utility", async (_event, payload 
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:openAssetInSb3Utility", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:openAssetInSb3Utility", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const relativePath = String(payload.relativePath || "").trim().replaceAll("\\", "/");
@@ -3437,7 +3597,7 @@ ipcMain.handle("workbench:openAssetInSb3Utility", async (_event, payload = {}) =
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:importTexture", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:importTexture", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const resource = resolveWorkbenchExistingResource(projectPath, payload.mainAB);
@@ -3535,7 +3695,7 @@ ipcMain.handle("workbench:importTexture", async (_event, payload = {}) => {
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:exportProcessedTexture", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:exportProcessedTexture", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const dataUrl = String(payload.dataUrl || "");
@@ -3575,7 +3735,7 @@ ipcMain.handle("workbench:exportProcessedTexture", async (_event, payload = {}) 
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:preprocessTemplate", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:preprocessTemplate", async (_event, payload = {}) => {
   let temporaryOutputPath = "";
   let preserveTemporaryOutput = false;
   try {
@@ -3654,9 +3814,9 @@ ipcMain.handle("workbench:preprocessTemplate", async (_event, payload = {}) => {
     if (temporaryOutputPath && !preserveTemporaryOutput) fs.rmSync(temporaryOutputPath, { force: true });
   }
 });
-ipcMain.handle("workbench:updateItemResourceFields", async (_event, payload = {}) => updateWorkbenchItemResourceFields(payload));
-ipcMain.handle("workbench:applyMainResource", async (_event, payload = {}) => applyWorkbenchMainResource(payload));
-ipcMain.handle("workbench:transformFbx", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:updateItemResourceFields", async (_event, payload = {}) => updateWorkbenchItemResourceFields(payload));
+handleDesktopRequest("workbench:applyMainResource", async (_event, payload = {}) => applyWorkbenchMainResource(payload));
+handleDesktopRequest("workbench:transformFbx", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const sourcePath = validateWorkbenchFbxFile(projectPath, payload.sourcePath);
@@ -3707,7 +3867,7 @@ ipcMain.handle("workbench:transformFbx", async (_event, payload = {}) => {
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:removeFbxSkin", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:removeFbxSkin", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const sourcePath = validateWorkbenchFbxFile(projectPath, payload.sourcePath);
@@ -3745,7 +3905,7 @@ ipcMain.handle("workbench:removeFbxSkin", async (_event, payload = {}) => {
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:bindHs2Skeleton", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:bindHs2Skeleton", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const sourcePath = validateWorkbenchFbxFile(projectPath, payload.sourcePath);
@@ -3804,7 +3964,7 @@ ipcMain.handle("workbench:bindHs2Skeleton", async (_event, payload = {}) => {
     return { ok: false, error: error.message };
   }
 });
-ipcMain.handle("workbench:transferFbxWeights", async (_event, payload = {}) => {
+handleDesktopRequest("workbench:transferFbxWeights", async (_event, payload = {}) => {
   try {
     const { projectPath } = validateWorkbenchProject(payload);
     const targetPath = validateWorkbenchFbxFile(projectPath, payload.targetPath);
@@ -3907,7 +4067,7 @@ async function findWorkbenchOldZipmodsByGuid(guid, gameDir) {
 async function indexWorkbenchModDatabase(gameDir, zipmodPath, onProgress) {
   const normalizedGameDir = path.resolve(String(gameDir || ""));
   const normalizedZipmodPath = path.resolve(String(zipmodPath || ""));
-  const configuredWorkerCount = loadSettingsFile()?.settings?.databaseWorkerCount;
+  const settings = loadSettingsFile()?.settings;
   const submitted = await fetchBackend("/tasks", {
     method: "POST",
     body: {
@@ -3915,7 +4075,8 @@ async function indexWorkbenchModDatabase(gameDir, zipmodPath, onProgress) {
       payload: {
         game_dir: normalizedGameDir,
         zipmod_path: normalizedZipmodPath,
-        worker_count: configuredWorkerCount
+        worker_count: settings?.databaseWorkerCount,
+        auxiliary_mod_dirs: settings?.auxiliaryModDirs
       }
     }
   });
@@ -3974,7 +4135,7 @@ async function indexWorkbenchModDatabase(gameDir, zipmodPath, onProgress) {
   }
 }
 
-ipcMain.handle("workbench:packageMod", async (event, payload = {}) => {
+handleDesktopRequest("workbench:packageMod", async (event, payload = {}) => {
   try {
     const { projectPath, project } = validateWorkbenchProject(payload);
     event.sender.send("workbench:packageProgress", {
@@ -4009,8 +4170,37 @@ ipcMain.handle("workbench:packageMod", async (event, payload = {}) => {
   }
 });
 
-ipcMain.handle("settings:load", async () => {
+handleDesktopRequest("settings:load", async () => {
   return loadSettingsFile();
+});
+
+handleDesktopRequest("fonts:listSystem", async () => {
+  try {
+    return { ok: true, fonts: await listSystemFonts(execFileText) };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+handleDesktopRequest("fonts:import", async () => {
+  try {
+    const selected = await dialog.showOpenDialog({
+      title: "导入界面字体", properties: ["openFile"],
+      filters: [{ name: "字体", extensions: ["ttf", "otf", "woff", "woff2"] }]
+    });
+    if (selected.canceled || !selected.filePaths[0]) return { ok: true, canceled: true };
+    return { ok: true, font: await importFontFile(selected.filePaths[0], path.join(path.dirname(settingsPath()), "fonts")) };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+handleDesktopRequest("fonts:read", async (_event, file) => {
+  try {
+    return { ok: true, dataUrl: await readFontFile(file, path.join(path.dirname(settingsPath()), "fonts")) };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
 });
 
 ipcMain.on("settings:getStartupWallpaper", (event) => {
@@ -4029,13 +4219,17 @@ ipcMain.on("renderer:ready", (event) => {
   readiness.rendererReady = true;
   readiness.logPageLoadStep?.("renderer-ready", "renderer");
   readiness.revealWindow?.("renderer-ready");
+  if (appUpdate?.snapshot().enabled && !startupUpdateTimer) {
+    startupUpdateTimer = setTimeout(() => { void appUpdate.check({ automatic: true }); }, 10000);
+    startupUpdateTimer.unref();
+  }
 });
 
-ipcMain.handle("settings:save", async (_event, settings) => {
+handleDesktopRequest("settings:save", async (_event, settings) => {
   return saveSettingsFile(settings);
 });
 
-ipcMain.handle("game:loadSetup", async (_event, gameDir) => {
+handleDesktopRequest("game:loadSetup", async (_event, gameDir) => {
   try {
     const rawGameDir = String(gameDir || "").trim();
     if (!rawGameDir) return { ok: false, error: "Game directory not found" };
@@ -4049,7 +4243,7 @@ ipcMain.handle("game:loadSetup", async (_event, gameDir) => {
   }
 });
 
-ipcMain.handle("game:saveSetup", async (_event, gameDir, setup) => {
+handleDesktopRequest("game:saveSetup", async (_event, gameDir, setup) => {
   try {
     const rawGameDir = String(gameDir || "").trim();
     if (!rawGameDir) return { ok: false, error: "Game directory not found" };
@@ -4075,20 +4269,21 @@ ipcMain.handle("game:saveSetup", async (_event, gameDir, setup) => {
   }
 });
 
-ipcMain.handle("game:ensurePlugins", async (_event, gameDir) => {
+handleDesktopRequest("game:ensurePlugins", async (_event, gameDir) => {
   try {
-    return ensureBundledPlugins(gameDir, {
+    return await ensureBundledPlugins(gameDir, {
       sourceDirectory: getBundledPluginDirectory({
         appIsPackaged: app.isPackaged,
         resourcesPath: process.resourcesPath
-      })
+      }),
+      databasePath: path.join(runtimeDir(), "star_manager.sqlite")
     });
   } catch (error) {
     return { ok: false, error: `检查 Star Manager 插件失败：${error.message}` };
   }
 });
 
-ipcMain.handle("shell:showItemInFolder", async (_event, filePath) => {
+handleDesktopRequest("shell:showItemInFolder", async (_event, filePath) => {
   if (!filePath || !fs.existsSync(filePath)) {
     return { ok: false, error: "File not found" };
   }
@@ -4138,11 +4333,11 @@ function launchFileInSb3Utility(filePath, allowedExtensions, missingError, resul
   }
 }
 
-ipcMain.handle("sb3utility:openUnity3d", async (_event, unity3dPath) => {
+handleDesktopRequest("sb3utility:openUnity3d", async (_event, unity3dPath) => {
   return launchUnity3dInSb3Utility(unity3dPath);
 });
 
-ipcMain.handle("game:launchExecutable", async (_event, launchType, gameDir) => {
+handleDesktopRequest("game:launchExecutable", async (_event, launchType, gameDir) => {
   const executableName = gameExecutables[launchType];
   if (!executableName) {
     return { ok: false, error: "Unknown launcher" };
@@ -4190,6 +4385,16 @@ ipcMain.handle("game:launchExecutable", async (_event, launchType, gameDir) => {
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
+  try {
+    runtimeLog = createRuntimeLog(runtimeDir());
+    runtimeLog.captureConsole();
+    process.on("uncaughtExceptionMonitor", error => runtimeLog.write(error.stack || error, "main", "error"));
+  } catch (error) {
+    dialog.showErrorBox("无法创建运行日志", `${error.message}\n请检查 runtime 目录权限和磁盘空间后重试。`);
+    app.quit();
+    return;
+  }
+  console.log(`[log] new session: ${runtimeLog.file}`);
   const startupStart = process.hrtime.bigint();
   Menu.setApplicationMenu(null);
   logStartupStep("app.whenReady", startupStart, "(menu cleared)");
@@ -4210,6 +4415,18 @@ app.whenReady().then(async () => {
   });
 
   const backendStart = process.hrtime.bigint();
+  if (app.isPackaged) {
+    try {
+      prepareRuntimeDirectory({
+        runtime: runtimeDir(), seedDirectory: path.join(process.resourcesPath, "runtime-seed", "remote")
+      });
+    } catch (error) {
+      dialog.showErrorBox("无法准备应用数据", `${error.message}\n原数据已保留，请检查磁盘空间和目录权限后重试。`);
+      app.quit();
+      return;
+    }
+  }
+  initializeAppUpdates();
   await startPythonBackend();
   logStartupStep("backend startup phase", backendStart, `(port=${backendPort})`);
 
@@ -4230,13 +4447,16 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   appShutdownStarted = true;
   app.isQuitting = true;
-  clearModelPreviewCache();
-  void shutdownBackend("app is quitting").finally(() => {
+  if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
+  void unityPreview.stopAll(true).then(() => {
+    clearModelPreviewCache();
+    return shutdownBackend("app is quitting");
+  }).finally(() => {
     app.quit();
   });
 });
 
-ipcMain.handle("blender:openFbx", async (_event, blenderPath, fbxPath) => {
+handleDesktopRequest("blender:openFbx", async (_event, blenderPath, fbxPath) => {
   const normalizedBlenderPath = path.resolve(String(blenderPath || ""));
   const normalizedFbxPath = path.resolve(String(fbxPath || ""));
   const blenderName = path.basename(normalizedBlenderPath).toLowerCase();
@@ -4316,7 +4536,7 @@ ipcMain.handle("blender:openFbx", async (_event, blenderPath, fbxPath) => {
   }
 });
 
-ipcMain.handle("shell:openDirectory", async (_event, directoryPath) => {
+handleDesktopRequest("shell:openDirectory", async (_event, directoryPath) => {
   if (!directoryPath || !fs.existsSync(directoryPath) || !fs.statSync(directoryPath).isDirectory()) {
     return { ok: false, error: "Directory not found" };
   }
@@ -4324,7 +4544,7 @@ ipcMain.handle("shell:openDirectory", async (_event, directoryPath) => {
   return error ? { ok: false, error } : { ok: true };
 });
 
-ipcMain.handle("shell:openRepository", async () => {
+handleDesktopRequest("shell:openRepository", async () => {
   try {
     await shell.openExternal(GITHUB_REPOSITORY_URL);
     return { ok: true };

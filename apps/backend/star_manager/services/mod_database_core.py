@@ -1,17 +1,66 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 from star_manager.core.runtime_paths import BACKEND_ROOT, runtime_root
 
 DEFAULT_DB_PATH = runtime_root() / "star_manager.sqlite"
 DEFAULT_THUMBNAIL_DIR = runtime_root() / "thumbnails"
 VENDOR_DIR = BACKEND_ROOT / ".vendor"
+# Bump when index generation changes require every resource to be rebuilt.
+DATABASE_BUILDER_VERSION = "3"
+CARD_DEPENDENCY_PARSER_VERSION = "1"
+CARD_DEPENDENCY_PARSER_VERSION_KEY = "character_card_dependency_parser_version"
 UNKNOWN_AUTHOR = "\u672a\u77e5\u4f5c\u8005"
 STUDIO_ITEM_KIND = "__studio_item__"
+MOD_INDEX_GAME_DIR = "mod_index_game_dir"
+MOD_INDEX_AUXILIARY_DIRS = "mod_index_auxiliary_dirs"
+
+
+def mod_library_roots(game_dir: Path, auxiliary_mod_dirs: Sequence[Path | str] = ()) -> tuple[Path, ...]:
+    primary = (game_dir / "mods").resolve()
+    auxiliary = (Path(directory).expanduser().resolve() for directory in auxiliary_mod_dirs)
+    return tuple(dict.fromkeys((primary, *auxiliary)))
+
+
+def read_auxiliary_mod_dirs(settings: dict) -> tuple[str, ...]:
+    directories = settings.get("auxiliary_mod_dirs")
+    if not isinstance(directories, list):
+        directories = [settings.get("auxiliary_mod_dir")]
+    return tuple(directory for directory in directories if isinstance(directory, str) and directory.strip())
+
+
+def get_indexed_auxiliary_mod_dirs(conn: sqlite3.Connection) -> tuple[str, ...]:
+    directories = get_database_metadata(conn, MOD_INDEX_AUXILIARY_DIRS)
+    if directories:
+        try:
+            return read_auxiliary_mod_dirs({"auxiliary_mod_dirs": json.loads(directories)})
+        except ValueError:
+            return ()
+    return read_auxiliary_mod_dirs({"auxiliary_mod_dir": get_database_metadata(conn, "mod_index_auxiliary_dir")})
+
+
+def resolve_game_dir_from_zipmod(
+    file_path: str, relative_path: str, indexed_game_dir: str = "", *, conn: sqlite3.Connection | None = None
+) -> Path:
+    if conn is not None:
+        try:
+            indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
+        except sqlite3.OperationalError as error:
+            if str(error) != "no such table: database_metadata":
+                raise
+    if indexed_game_dir:
+        return Path(indexed_game_dir)
+    zipmod_path = Path(file_path).resolve()
+    mods_dir = zipmod_path.parent
+    for _part in Path(relative_path or "").parent.parts:
+        mods_dir = mods_dir.parent
+    return mods_dir.parent
 
 MOD_ITEMS_COLUMNS = [
     "id",
@@ -54,6 +103,19 @@ class ManifestData:
     author: str
     scan_status: str
     scan_error: str
+    mod_types: tuple[str, ...] = ("normal",)
+
+
+def parse_mod_types(value: str) -> tuple[str, ...]:
+    """Read stored classifications without treating unclassified rows as normal."""
+    try:
+        values = json.loads(value)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(values, list):
+        return ()
+    special = tuple(kind for kind in ("uncensor", "shader", "studio") if kind in values)
+    return special or (("normal",) if "normal" in values else ())
 
 
 @dataclass(frozen=True)
@@ -249,6 +311,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             name TEXT NOT NULL DEFAULT '',
             version TEXT NOT NULL DEFAULT '',
             author TEXT NOT NULL DEFAULT '',
+            visibility TEXT NOT NULL DEFAULT '',
+            mod_types_json TEXT NOT NULL DEFAULT '[]',
             file_path TEXT NOT NULL,
             relative_path TEXT NOT NULL DEFAULT '',
             file_name TEXT NOT NULL DEFAULT '',
@@ -353,6 +417,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             file_name TEXT NOT NULL DEFAULT '',
             version TEXT NOT NULL DEFAULT '',
             author TEXT NOT NULL DEFAULT '',
+            mod_types_json TEXT NOT NULL DEFAULT '[]',
             file_size INTEGER NOT NULL DEFAULT 0,
             modified_at TEXT NOT NULL DEFAULT '',
             reason TEXT NOT NULL DEFAULT 'duplicate_guid',
@@ -437,10 +502,21 @@ def init_db(conn: sqlite3.Connection) -> None:
             UNIQUE(zipmod_id, resource_path)
         );
 
+        CREATE TABLE IF NOT EXISTS unity3d_repack_recovery (
+            zipmod_id INTEGER PRIMARY KEY REFERENCES zipmods(id) ON DELETE CASCADE,
+            file_path TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL,
+            output_sha256 TEXT NOT NULL,
+            details_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_unity3d_providers_resource_key
             ON unity3d_providers(resource_key);
         CREATE INDEX IF NOT EXISTS idx_unity3d_providers_zipmod_path
             ON unity3d_providers(zipmod_path);
+        CREATE INDEX IF NOT EXISTS idx_unity3d_provider_archives_guid
+            ON unity3d_provider_archives(guid);
         CREATE INDEX IF NOT EXISTS idx_zipmod_unity3d_dependencies_zipmod_id
             ON zipmod_unity3d_dependencies(zipmod_id);
 
@@ -455,6 +531,9 @@ def init_db(conn: sqlite3.Connection) -> None:
     )
     ensure_column(conn, "zipmods", "file_size", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "zipmods", "modified_at", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "zipmods", "visibility", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "zipmods", "mod_types_json", "TEXT NOT NULL DEFAULT '[]'")
+    ensure_column(conn, "duplicate_zipmods", "mod_types_json", "TEXT NOT NULL DEFAULT '[]'")
     ensure_column(conn, "zipmods", "unity3d_status", "TEXT NOT NULL DEFAULT ''")
     ensure_column(conn, "zipmods", "unity3d_not_in_mod_count", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "zipmods", "unity3d_in_mod_count", "INTEGER NOT NULL DEFAULT 0")
@@ -555,6 +634,15 @@ def set_database_metadata(conn: sqlite3.Connection, key: str, value: str) -> Non
 def get_database_metadata(conn: sqlite3.Connection, key: str) -> str:
     row = conn.execute("SELECT value FROM database_metadata WHERE key = ?", (key,)).fetchone()
     return str(row["value"]) if row else ""
+
+
+def database_version_status(conn: sqlite3.Connection | None = None) -> dict:
+    version = get_database_metadata(conn, "database_version") if conn is not None else ""
+    return {
+        "database_version": version,
+        "builder_version": DATABASE_BUILDER_VERSION,
+        "requires_full_rebuild": version != DATABASE_BUILDER_VERSION,
+    }
 
 
 def ensure_column(

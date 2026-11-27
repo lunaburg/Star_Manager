@@ -29,7 +29,7 @@ def test_read_endpoints_do_not_request_schema_lock_during_write_transaction():
             assert status["exists"] is True
 
             with patch(
-                "star_manager.services.card_library.extract_auto_resolver_records_from_card",
+                "star_manager.services.card_library.extract_character_dependency_records_from_card",
                 return_value=[{"ModID": "missing.mod", "CategoryNo": 1, "Slot": 2}],
             ):
                 dependencies = resolve_card_dependencies("test.png", db_path=db_path)

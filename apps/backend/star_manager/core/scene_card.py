@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, BinaryIO
 
 from star_manager.core.card_parser import (
     UNIVERSAL_AUTO_RESOLVER_ID,
@@ -19,6 +22,9 @@ SCENE_MAP_GUID_FIELD = "mapInfoGUID"
 SCENE_ITEM_INFO_FIELD = "itemInfo"
 SCENE_PATTERN_INFO_FIELD = "patternInfo"
 AIS_CHARACTER_MARKER = "【AIS_Chara】"
+_SCENE_COVER_CACHE_LIMIT = 8192
+_scene_cover_cache: OrderedDict[Path, tuple[tuple[int, int, int], int | None]] = OrderedDict()
+_scene_cover_cache_lock = Lock()
 
 
 def find_png_end(data: bytes) -> int:
@@ -37,6 +43,71 @@ def find_png_end(data: bytes) -> int:
         if chunk_type == b"IEND":
             return cursor
     raise ValueError("PNG IEND chunk was not found.")
+
+
+def find_png_end_in_file(file: BinaryIO, file_size: int) -> int:
+    """Find the cover boundary by seeking over PNG chunks without reading their data."""
+    if file.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+        raise ValueError("Input is not a PNG file.")
+    while file.tell() + 12 <= file_size:
+        header = file.read(8)
+        if len(header) != 8:
+            break
+        chunk_size = int.from_bytes(header[:4], "big")
+        chunk_end = file.tell() + chunk_size + 4
+        if chunk_end > file_size:
+            raise ValueError("PNG chunk data is truncated.")
+        if header[4:] == b"IEND":
+            return chunk_end
+        file.seek(chunk_end)
+    raise ValueError("PNG IEND chunk was not found.")
+
+
+def has_scene_marker(file: BinaryIO, png_end: int) -> bool:
+    """Match the scene marker without parsing embedded cards or dependencies."""
+    marker = STUDIO_SCENE_MARKER.encode("utf-8")
+    overlap = b""
+    file.seek(png_end - 4)
+    while chunk := file.read(65536):
+        data = overlap + chunk
+        if marker in data:
+            return True
+        overlap = data[1 - len(marker):]
+    return False
+
+
+def _scene_file_signature(stat: os.stat_result) -> tuple[int, int, int]:
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def scene_card_cover_end(
+    path: Path, stat: os.stat_result, *, file: BinaryIO | None = None
+) -> int | None:
+    """Share the scene marker check and PNG boundary between listing and image requests."""
+    signature = _scene_file_signature(stat)
+    with _scene_cover_cache_lock:
+        cached = _scene_cover_cache.get(path)
+        if cached is not None and cached[0] == signature:
+            _scene_cover_cache.move_to_end(path)
+            return cached[1]
+
+    if file is None:
+        with path.open("rb") as source:
+            return scene_card_cover_end(path, os.fstat(source.fileno()), file=source)
+
+    try:
+        png_end = find_png_end_in_file(file, stat.st_size)
+        cover_end = png_end if has_scene_marker(file, png_end) else None
+    except ValueError:
+        cover_end = None
+
+    if _scene_file_signature(os.fstat(file.fileno())) == signature:
+        with _scene_cover_cache_lock:
+            _scene_cover_cache[path] = (signature, cover_end)
+            _scene_cover_cache.move_to_end(path)
+            if len(_scene_cover_cache) > _SCENE_COVER_CACHE_LIMIT:
+                _scene_cover_cache.popitem(last=False)
+    return cover_end
 
 
 def extract_scene_data(file_bytes: bytes) -> bytes:

@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import itertools
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import zipfile
 from time import perf_counter
@@ -17,7 +17,8 @@ from uuid import uuid4
 
 from star_manager.core.card_parser import (
     AIS_CARD_MARKERS,
-    extract_auto_resolver_records_from_card,
+    UNCENSOR_CATEGORY_PREFIX,
+    extract_character_dependency_records_from_card,
     extract_character_profile_from_card,
     extract_character_profile_from_card_data,
     get_card_block,
@@ -51,6 +52,7 @@ from star_manager.core.scene_card import (
     extract_scene_character_cards,
     find_png_end,
     inspect_scene_card_file,
+    scene_card_cover_end,
 )
 from star_manager.core.character_profile import (
     CharacterProfileUpdateError,
@@ -70,13 +72,12 @@ from star_manager.services.mod_database_core import (
 from star_manager.services.trash import move_to_trash
 from star_manager.services.builtin_database import resolve_builtin_coordinate_dependencies
 from star_manager.services.mod_database_queries import export_zipmods
+from star_manager.services.uncensor_dependencies import load_uncensor_providers
 
 
 CARD_ROOT_PARTS = ("UserData", "chara")
 DEFAULT_CARD_PREVIEW_DIR = runtime_root() / "card_previews"
 DEFAULT_CLOTHES_CARD_INDEX_PATH = runtime_root() / "clothes_card_index.sqlite"
-STANDARD_CARD_SIZE = (252, 352)
-SCENE_CARD_SIZE = (320, 180)
 _CLOTHES_CARD_INDEX_SCHEMA_VERSION = 1
 _CLOTHES_CARD_INDEX_SCAN_BUDGET = 96
 _CLOTHES_INDEX_JOBS: dict[str, dict[str, object]] = {}
@@ -268,7 +269,7 @@ def validate_scene_root(game_dir: str) -> tuple[bool, Path, str]:
     root = get_scene_root(game_dir)
     if not root.is_dir():
         return False, root, "未找到 UserData/studio/scene 场景卡目录"
-    return True, root, ""
+    return True, root.resolve(), ""
 
 
 def resolve_coordinate_directory(root: Path, relative_path: str = "") -> Path:
@@ -693,7 +694,9 @@ def _clothes_card_listing_payload(
         _clothes_index_relative_key(normalize_relative(file_path, root))
         for file_path, _ in png_files
     }
-    target_count = offset + (limit if limit is not None else _CLOTHES_CARD_INDEX_SCAN_BUDGET)
+    target_count = None
+    if limit is not None and len(png_files) > _CLOTHES_CARD_INDEX_SCAN_BUDGET:
+        target_count = offset + limit
     scanned_rows: list[tuple[Path, os.stat_result, dict[str, object] | None]] = []
     conn = _open_clothes_card_index(index_path)
     try:
@@ -713,7 +716,6 @@ def _clothes_card_listing_payload(
                 [(root_key, key) for key in stale_keys],
             )
 
-        scan_all = len(png_files) <= _CLOTHES_CARD_INDEX_SCAN_BUDGET
         valid_seen = 0
         scan_blocked = False
         scan_stop_index: int | None = None
@@ -724,7 +726,7 @@ def _clothes_card_listing_payload(
                 if int(row["is_valid"] or 0):
                     valid_seen += 1
                 continue
-            if not scan_all and valid_seen >= target_count:
+            if target_count is not None and valid_seen >= target_count:
                 scan_stop_index = file_index
                 break
             if len(scanned_rows) >= _CLOTHES_CARD_INDEX_SCAN_BUDGET:
@@ -833,12 +835,14 @@ def _clothes_card_listing_payload(
             valid_total = len(valid_files)
             response_rows = valid_files if limit is None else valid_files[offset : offset + limit]
         cards: list[dict[str, object]] = []
+        game_query = quote(str(Path(game_dir).resolve()))
+        folder_relative_path = normalize_relative(folder, root)
         for file_path, stat, row in response_rows:
             card_relative_path = normalize_relative(file_path, root)
             image_version = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
             image_url = (
                 "/library/clothes/image?"
-                + f"game_dir={quote(str(Path(game_dir).resolve()))}&path={quote(card_relative_path)}"
+                + f"game_dir={game_query}&path={quote(card_relative_path)}"
                 + f"&v={quote(image_version)}"
             )
             cards.append(
@@ -847,7 +851,7 @@ def _clothes_card_listing_payload(
                     "filename": file_path.name,
                     "name": str(row["card_name"] or file_path.stem),
                     "relative_path": card_relative_path,
-                    "directory": normalize_relative(file_path.parent, root),
+                    "directory": folder_relative_path,
                     "absolute_path": str(file_path),
                     "thumbnail_url": image_url,
                     "cover_url": image_url + "&original=1",
@@ -917,7 +921,7 @@ def build_coordinate_tree_node(
     )
     relative_path = normalize_relative(folder, root)
     directory_key = _clothes_index_relative_key(relative_path)
-    exact_count = valid_counts.get(directory_key) if valid_counts is not None else None
+    exact_count = valid_counts.get(directory_key, 0) if valid_counts is not None else None
     return {
         "id": relative_path or ".",
         "name": "服装卡" if folder.resolve() == root.resolve() else folder.name,
@@ -1062,15 +1066,19 @@ def _scene_card_row(game_dir: str, root: Path, card_path: Path, stat: os.stat_re
 def _scene_card_files(folder: Path) -> list[tuple[Path, os.stat_result]]:
     """Return only PNGs carrying a valid StudioNEOV2 scene payload."""
     cards: list[tuple[Path, os.stat_result]] = []
-    for file_path in folder.iterdir():
-        if not file_path.is_file() or file_path.suffix.lower() != ".png":
-            continue
-        if inspect_scene_card_file(file_path, include_character_dependencies=False) is None:
-            continue
-        try:
-            cards.append((file_path, file_path.stat()))
-        except OSError:
-            continue
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not entry.name.lower().endswith(".png"):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                file_stat = entry.stat()
+                file_path = Path(entry.path)
+                if scene_card_cover_end(file_path, file_stat) is not None:
+                    cards.append((file_path, file_stat))
+            except OSError:
+                continue
     return cards
 
 
@@ -1430,69 +1438,49 @@ def update_character_card_index_directory(source: Path, target: Path, root: Path
         conn.close()
 
 
-def normalized_card_preview_path(
-    card_path: Path,
-    preview_dir: Path = DEFAULT_CARD_PREVIEW_DIR,
-    size: tuple[int, int] = STANDARD_CARD_SIZE,
-) -> Path:
-    stat = card_path.stat()
-    key = "|".join(
-        [
-            str(card_path.resolve()),
-            str(stat.st_size),
-            str(stat.st_mtime_ns),
-            f"{size[0]}x{size[1]}",
-        ]
-    )
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
-    return preview_dir / digest[:2] / digest[2:4] / f"{digest}.png"
+def prune_legacy_card_previews(preview_dir: Path = DEFAULT_CARD_PREVIEW_DIR) -> int:
+    """Remove only the generated two-level SHA-1 preview cache."""
+    def is_cache_directory(path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        return stat.S_ISDIR(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
 
+    def remove_empty_directory(path: Path) -> None:
+        try:
+            path.rmdir()
+        except OSError:
+            pass
 
-def normalize_card_preview(
-    card_path: Path,
-    preview_dir: Path = DEFAULT_CARD_PREVIEW_DIR,
-    size: tuple[int, int] = STANDARD_CARD_SIZE,
-) -> Path:
-    output_path = normalized_card_preview_path(card_path, preview_dir, size)
-    if output_path.is_file():
-        return output_path
-    return normalize_card_preview_from_data(
-        card_path,
-        card_path.read_bytes(),
-        preview_dir,
-        size,
-    )
+    if not is_cache_directory(preview_dir):
+        return 0
 
-
-def normalize_card_preview_from_data(
-    card_path: Path,
-    file_data: bytes,
-    preview_dir: Path = DEFAULT_CARD_PREVIEW_DIR,
-    size: tuple[int, int] = STANDARD_CARD_SIZE,
-) -> Path:
-    """Create a normalized preview without opening the card path again."""
-    output_path = normalized_card_preview_path(card_path, preview_dir, size)
-    if output_path.is_file():
-        return output_path
-
-    try:
-        from PIL import Image, ImageOps
-    except ImportError:
-        return card_path
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(io.BytesIO(file_data)) as image:
-        source = image.convert("RGBA")
-        fitted = ImageOps.contain(source, size, method=Image.Resampling.LANCZOS)
-        canvas = Image.new("RGBA", size, (255, 255, 255, 0))
-        left = (size[0] - fitted.width) // 2
-        top = (size[1] - fitted.height) // 2
-        canvas.alpha_composite(fitted, (left, top))
-        buffer = io.BytesIO()
-        canvas.save(buffer, format="PNG", optimize=True)
-        output_path.write_bytes(buffer.getvalue())
-
-    return output_path
+    removed = 0
+    shard_pattern = "[0-9a-f][0-9a-f]"
+    for first in preview_dir.glob(shard_pattern):
+        if not is_cache_directory(first):
+            continue
+        for second in first.glob(shard_pattern):
+            if not is_cache_directory(second):
+                continue
+            prefix = first.name + second.name
+            for path in second.glob(f"{prefix}*.png"):
+                if re.fullmatch(r"[0-9a-f]{40}\.png", path.name) is None:
+                    continue
+                try:
+                    if stat.S_ISREG(path.lstat().st_mode):
+                        path.unlink()
+                        removed += 1
+                except OSError:
+                    # A locked or concurrently removed file can be retried next startup.
+                    continue
+            remove_empty_directory(second)
+        remove_empty_directory(first)
+    remove_empty_directory(preview_dir)
+    return removed
 
 
 def delete_character_card(
@@ -1517,7 +1505,7 @@ def delete_character_card(
     if card_path.suffix.lower() != ".png" or not is_ais_card(str(card_path)):
         return {"ok": False, "error": "目标文件不是有效的 AIS 人物卡。"}
 
-    cached_paths: set[Path] = {normalized_card_preview_path(card_path, preview_dir).resolve()}
+    cached_paths: set[Path] = set()
     resolved_db_path = Path(db_path).resolve()
     if resolved_db_path.is_file():
         conn = sqlite3.connect(resolved_db_path)
@@ -1914,6 +1902,7 @@ def list_character_cards(
     metadata_updates: list[tuple[str, str, int, int, int, int, str]] = []
 
     listing_reads = 0
+    game_query = quote(str(Path(game_dir).resolve()))
     card_loop_started_at = perf_counter()
     for file_path in card_files_for_page:
         resolved_file_path = str(file_path.resolve())
@@ -1966,7 +1955,7 @@ def list_character_cards(
         image_version = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
         image_url = (
             "/library/cards/image?"
-            + f"game_dir={quote(str(Path(game_dir).resolve()))}&path={quote(card_relative_path)}"
+            + f"game_dir={game_query}&path={quote(card_relative_path)}"
             + f"&v={quote(image_version)}"
         )
         cards.append(
@@ -2381,7 +2370,7 @@ def resolve_character_card_dependencies(
     game_dir: str | Path,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> list[dict]:
-    """Resolve UAR dependencies and original-game Coordinate items for a character card."""
+    """Resolve mod dependencies and original-game Coordinate items for a character card."""
     dependencies = resolve_card_dependencies(card_path, db_path=db_path)
     try:
         coordinate_parts = extract_character_coordinate_parts(Path(card_path))
@@ -2430,10 +2419,13 @@ def reconcile_indexed_card_dependencies(
                 zipmod = dependency.get("zipmod") or {}
                 item = dependency.get("item") or {}
                 matched = bool(dependency.get("matched"))
+                category_no = str(dependency.get("category_no") or "")
+                if dependency.get("dependency_type") == "uncensor":
+                    category_no = UNCENSOR_CATEGORY_PREFIX + category_no
                 cached_dependencies.append(
                     {
-                        "mod_id": str(dependency.get("mod_id") or ""),
-                        "category_no": str(dependency.get("category_no") or ""),
+                        "mod_id": str(dependency.get("mod_id") or dependency.get("resource_guid") or ""),
+                        "category_no": category_no,
                         "slot": str(dependency.get("slot") or ""),
                         "local_slot": str(dependency.get("local_slot") or ""),
                         "zipmod_id": zipmod.get("id"),
@@ -2500,7 +2492,6 @@ def set_character_card_favorite(
     stat = card_path.stat()
     index_warning = ""
     try:
-        preview = normalize_card_preview(card_path, preview_dir)
         resolved_db_path = Path(db_path).resolve()
         if resolved_db_path.is_file():
             conn = sqlite3.connect(resolved_db_path)
@@ -2512,14 +2503,13 @@ def set_character_card_favorite(
                         """
                         UPDATE character_cards
                         SET favorite = ?, metadata_file_size = ?, metadata_modified_ns = ?,
-                            preview_cache_path = ?, modified_at = ?, last_scanned_at = ?
+                            preview_cache_path = '', modified_at = ?, last_scanned_at = ?
                         WHERE file_path = ?
                         """,
                         (
                             int(bool(favorite)),
                             stat.st_size,
                             stat.st_mtime_ns,
-                            str(preview) if preview != card_path else "",
                             timestamp_to_utc(stat.st_mtime),
                             utc_now(),
                             str(card_path.resolve()),
@@ -2569,7 +2559,6 @@ def set_character_card_rating(
     stat = card_path.stat()
     index_warning = ""
     try:
-        preview = normalize_card_preview(card_path, preview_dir)
         resolved_db_path = Path(db_path).resolve()
         if resolved_db_path.is_file():
             conn = sqlite3.connect(resolved_db_path)
@@ -2581,14 +2570,13 @@ def set_character_card_rating(
                         """
                         UPDATE character_cards
                         SET rating = ?, metadata_file_size = ?, metadata_modified_ns = ?,
-                            preview_cache_path = ?, modified_at = ?, last_scanned_at = ?
+                            preview_cache_path = '', modified_at = ?, last_scanned_at = ?
                         WHERE file_path = ?
                         """,
                         (
                             rating,
                             stat.st_size,
                             stat.st_mtime_ns,
-                            str(preview) if preview != card_path else "",
                             timestamp_to_utc(stat.st_mtime),
                             utc_now(),
                             str(card_path.resolve()),
@@ -2638,7 +2626,6 @@ def set_character_card_tags(
     stat = card_path.stat()
     index_warning = ""
     try:
-        preview = normalize_card_preview(card_path, preview_dir)
         resolved_db_path = Path(db_path).resolve()
         if resolved_db_path.is_file():
             conn = sqlite3.connect(resolved_db_path)
@@ -2650,7 +2637,7 @@ def set_character_card_tags(
                         """
                         UPDATE character_cards
                         SET tags_json = ?, favorite = ?, rating = ?, metadata_file_size = ?,
-                            metadata_modified_ns = ?, preview_cache_path = ?, modified_at = ?,
+                            metadata_modified_ns = ?, preview_cache_path = '', modified_at = ?,
                             last_scanned_at = ?
                         WHERE file_path = ?
                         """,
@@ -2660,7 +2647,6 @@ def set_character_card_tags(
                             int(metadata["rating"]),
                             stat.st_size,
                             stat.st_mtime_ns,
-                            str(preview) if preview != card_path else "",
                             timestamp_to_utc(stat.st_mtime),
                             utc_now(),
                             str(card_path.resolve()),
@@ -2748,7 +2734,6 @@ def update_character_card_profile(
     index_warning = ""
     resolved_db_path = Path(db_path).resolve()
     try:
-        preview = normalize_card_preview(card_path, preview_dir)
         if resolved_db_path.is_file():
             conn = sqlite3.connect(resolved_db_path)
             conn.row_factory = sqlite3.Row
@@ -2759,14 +2744,13 @@ def update_character_card_profile(
                         """
                         UPDATE character_cards
                         SET chara_name = ?, metadata_file_size = ?, metadata_modified_ns = ?,
-                            preview_cache_path = ?, modified_at = ?, last_scanned_at = ?
+                            preview_cache_path = '', modified_at = ?, last_scanned_at = ?
                         WHERE file_path = ?
                         """,
                         (
                             str(profile.get("fullname") or card_path.stem),
                             stat.st_size,
                             stat.st_mtime_ns,
-                            str(preview) if preview != card_path else "",
                             timestamp_to_utc(stat.st_mtime),
                             utc_now(),
                             str(card_path.resolve()),
@@ -2812,7 +2796,6 @@ def replace_character_card_cover(
     stat = card_path.stat()
     index_warning = ""
     try:
-        preview = normalize_card_preview(card_path, preview_dir)
         resolved_db_path = Path(db_path).resolve()
         if resolved_db_path.is_file():
             conn = sqlite3.connect(resolved_db_path)
@@ -2823,14 +2806,13 @@ def replace_character_card_cover(
                     conn.execute(
                         """
                         UPDATE character_cards
-                        SET metadata_file_size = ?, metadata_modified_ns = ?, preview_cache_path = ?,
+                        SET metadata_file_size = ?, metadata_modified_ns = ?, preview_cache_path = '',
                             modified_at = ?, last_scanned_at = ?
                         WHERE file_path = ?
                         """,
                         (
                             stat.st_size,
                             stat.st_mtime_ns,
-                            str(preview) if preview != card_path else "",
                             timestamp_to_utc(stat.st_mtime),
                             utc_now(),
                             str(card_path.resolve()),
@@ -3004,6 +2986,7 @@ def export_character_dependency_package(
             dependencies.append(dependency)
     zipmods_by_id: dict[int, dict] = {}
     missing_mod_ids: set[str] = set()
+    missing_uncensor_guids: set[str] = set()
     for dependency in dependencies:
         zipmod = dependency.get("zipmod") or {}
         try:
@@ -3012,6 +2995,8 @@ def export_character_dependency_package(
             zipmod_id = 0
         if zipmod_id > 0:
             zipmods_by_id[zipmod_id] = zipmod
+        elif dependency.get("resource_guid"):
+            missing_uncensor_guids.add(str(dependency["resource_guid"]))
         elif dependency.get("mod_id"):
             missing_mod_ids.add(str(dependency["mod_id"]))
 
@@ -3068,6 +3053,7 @@ def export_character_dependency_package(
             "resolved_zipmod_count": int(export_result.get("exported_count") or 0),
             "external_unity3d_count": int(export_result.get("exported_unity3d_count") or 0),
             "missing_mod_ids": sorted(missing_mod_ids, key=str.casefold),
+            "missing_uncensor_guids": sorted(missing_uncensor_guids, key=str.casefold),
             "copy_failures": list(export_result.get("failures") or []),
             "zipmods": [
                 {
@@ -3107,6 +3093,7 @@ def export_character_dependency_package(
             "exported_zipmod_count": int(export_result.get("exported_count") or 0),
             "exported_unity3d_count": int(export_result.get("exported_unity3d_count") or 0),
             "missing_mod_ids": sorted(missing_mod_ids, key=str.casefold),
+            "missing_uncensor_guids": sorted(missing_uncensor_guids, key=str.casefold),
             "failure_count": int(export_result.get("failure_count") or 0),
             "failures": list(export_result.get("failures") or []),
         }
@@ -3132,6 +3119,8 @@ def normalize_portable_dependency_types(dependency_types: object) -> tuple[str, 
 
 
 def portable_dependency_type(dependency: dict) -> str | None:
+    if dependency.get("dependency_type") == "uncensor":
+        return "body"
     property_name = re.sub(r"^outfit\.", "", str(dependency.get("property") or ""), flags=re.I)
     category_type = PORTABLE_DEPENDENCY_CATEGORY_TYPES.get(str(dependency.get("category_no") or "").strip())
     if re.match(r"^accessory\d+\.", property_name, flags=re.I) and category_type:
@@ -3168,7 +3157,8 @@ def unique_dependency_package_path(output_dir: Path, package_name: str, compress
 
 
 def resolve_card_dependencies(card_path: str, db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
-    return resolve_dependency_records(extract_auto_resolver_records_from_card(card_path), db_path=db_path)
+    records = extract_character_dependency_records_from_card(card_path)
+    return resolve_dependency_records(records, db_path=db_path)
 
 
 def resolve_dependency_records(records: list[dict], db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
@@ -3180,6 +3170,7 @@ def resolve_dependency_records(records: list[dict], db_path: Path = DEFAULT_DB_P
         conn.row_factory = sqlite3.Row
 
     try:
+        uncensor_providers = None
         for index, record in enumerate(records):
             if not isinstance(record, dict):
                 continue
@@ -3190,6 +3181,26 @@ def resolve_dependency_records(records: list[dict], db_path: Path = DEFAULT_DB_P
             category = dependency_record_value(dependency_record_field(record, "CategoryNo", "category_no"))
             slot = dependency_record_value(dependency_record_field(record, "Slot", "slot"))
             local_slot = dependency_record_value(dependency_record_field(record, "LocalSlot", "local_slot"))
+            if dependency_type == "uncensor":
+                if uncensor_providers is None:
+                    uncensor_providers = load_uncensor_providers(conn) if conn is not None else {}
+                zipmod, name = uncensor_providers.get((category, slot.casefold()), (None, ""))
+                resolved.append({
+                    "id": f"uncensor:{category}:{slot}",
+                    "mod_id": zipmod["guid"] if zipmod else "",
+                    "name": name or slot,
+                    "property": str(record.get("Property") or ""),
+                    "category_no": category,
+                    "slot": slot,
+                    "local_slot": "",
+                    "dependency_type": "uncensor",
+                    "source_type": "uncensor",
+                    "resource_guid": slot,
+                    "matched": zipmod is not None,
+                    "zipmod": zipmod,
+                    "item": None,
+                })
+                continue
             is_scene_map = dependency_type == "scene"
             allow_studio_item = dependency_type in {"scene_item", "scene_pattern"}
             item = (

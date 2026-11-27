@@ -1,0 +1,10 @@
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.csproj.AssemblyReference.cache
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.GeneratedMSBuildEditorConfig.editorconfig
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.AssemblyInfoInputs.cache
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.AssemblyInfo.cs
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.csproj.CoreCompileInputs.cache
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.sourcelink.json
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\bin\Release\net472\StarManager.CharacterCardDirectoryCache.dll
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\bin\Release\net472\StarManager.CharacterCardDirectoryCache.pdb
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.dll
+D:\Workspace\code_workspace\Star_Manager\apps\tools\star-manager-character-card-directory-cache\obj\Release\net472\StarManager.CharacterCardDirectoryCache.pdb

@@ -18,6 +18,8 @@ from star_manager.services.card_library import (  # noqa: E402
     resolve_card_dependencies,
 )
 from star_manager.services.mod_database_core import (  # noqa: E402
+    CARD_DEPENDENCY_PARSER_VERSION,
+    CARD_DEPENDENCY_PARSER_VERSION_KEY,
     init_db,
     set_database_metadata,
     timestamp_to_utc,
@@ -96,6 +98,7 @@ class CharacterCardDependencyTests(unittest.TestCase):
                 init_db(conn)
                 now = "2026-01-01T00:00:00+00:00"
                 with conn:
+                    set_database_metadata(conn, CARD_DEPENDENCY_PARSER_VERSION_KEY, CARD_DEPENDENCY_PARSER_VERSION)
                     zipmod_ids = {}
                     item_ids = {}
                     for guid in ["example.changed", "example.untouched"]:
@@ -254,6 +257,7 @@ class CharacterCardDependencyTests(unittest.TestCase):
                 init_db(conn)
                 with conn:
                     set_database_metadata(conn, "character_card_tags_cache_root", str(root.resolve()))
+                    set_database_metadata(conn, CARD_DEPENDENCY_PARSER_VERSION_KEY, CARD_DEPENDENCY_PARSER_VERSION)
                     for card_path, card_stat in ((unchanged, unchanged_stat), (old_path, old_stat)):
                         conn.execute(
                             """
@@ -565,7 +569,7 @@ class CharacterCardDependencyTests(unittest.TestCase):
                     },
                 ]
                 with patch(
-                    "star_manager.services.card_library.extract_auto_resolver_records_from_card",
+                    "star_manager.services.card_library.extract_character_dependency_records_from_card",
                     return_value=records,
                 ):
                     dependencies = resolve_card_dependencies("test.png", db_path=db_path)

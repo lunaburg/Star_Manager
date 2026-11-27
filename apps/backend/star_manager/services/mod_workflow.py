@@ -1,18 +1,17 @@
 import os
 import shutil
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from star_manager.core.card_parser import extract_mod_guids_from_card, is_ais_card
 from star_manager.core.zipmod_utils import (
-    copy_zipmods_preserving_tree,
     find_files,
     find_missing_abdata_paths,
-    find_zipmod_files,
     get_manifest_value,
     is_hs2_game_dir,
-    move_zipmods_preserving_tree,
 )
-from star_manager.services.mod_database import find_zipmod_paths_by_guid
+from star_manager.services.mod_database import find_zipmod_paths_by_guid, iter_zipmod_file_stats
+from star_manager.services.mod_database_core import mod_library_roots
 from star_manager.tools.mod_sorter import sort_zipmod
 
 
@@ -48,6 +47,7 @@ class ExtractOptions:
     output_dir: str = ""
     card_paths: set[str] = field(default_factory=set)
     zipmod_extract_mode: str = "copy"
+    auxiliary_mod_dirs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -104,7 +104,7 @@ def extract_mods(options, reporter=None):
 
     output_mods_dir = os.path.join(output_dir, "mods")
     output_card_dir = os.path.join(output_dir, "UserData", "chara", "female")
-    game_mods_dir = os.path.join(options.game_dir, "mods")
+    roots = mod_library_roots(Path(options.game_dir), options.auxiliary_mod_dirs)
 
     os.makedirs(output_mods_dir, exist_ok=True)
     os.makedirs(output_card_dir, exist_ok=True)
@@ -117,13 +117,13 @@ def extract_mods(options, reporter=None):
 
     reporter.message("Searching matching zipmods from mod database...")
     matched_mod_paths, database_missing_mods = get_depend_mods_paths_from_database(
-        required_guids, game_mods_dir, reporter
+        required_guids, roots[0], reporter, auxiliary_mod_dirs=options.auxiliary_mod_dirs
     )
     database_matched_mod_paths = set(matched_mod_paths)
 
     if database_missing_mods:
         reporter.message("Searching remaining matching zipmods from game directory...")
-        zipmod_files = find_zipmod_files(game_mods_dir)
+        zipmod_files = sorted(str(path) for _root, path, _stat in iter_zipmod_file_stats(roots))
         fallback_matched_paths, missing_mods = get_depend_mods_paths(database_missing_mods, zipmod_files, reporter)
         matched_mod_paths.update(fallback_matched_paths)
     else:
@@ -131,7 +131,7 @@ def extract_mods(options, reporter=None):
 
     is_move_mode = options.zipmod_extract_mode == "move"
     reporter.message(("Moving" if is_move_mode else "Copying") + " required zipmods to output directory...")
-    transfer_depend_mods_to_output(matched_mod_paths, game_mods_dir, output_mods_dir, is_move_mode, reporter)
+    transfer_depend_mods_to_output(matched_mod_paths, roots, output_mods_dir, is_move_mode, reporter)
 
     reporter.message("Searching missing unity3d / abdata files...")
     missing_abdata = copy_missing_abdata(options.game_dir, output_dir, reporter)
@@ -158,11 +158,13 @@ def get_depend_mods_guids(card_paths, reporter=None):
     return required_guids
 
 
-def get_depend_mods_paths_from_database(required_guids, game_mods_dir, reporter=None):
+def get_depend_mods_paths_from_database(required_guids, game_mods_dir, reporter=None, *, auxiliary_mod_dirs=()):
     reporter = reporter or WorkflowReporter()
     reporter.title("Find required mods in database")
     reporter.progress(0, 1)
-    matched_paths, missing_guids = find_zipmod_paths_by_guid(required_guids, mods_dir=game_mods_dir)
+    matched_paths, missing_guids = find_zipmod_paths_by_guid(
+        required_guids, mods_dir=game_mods_dir, auxiliary_mod_dirs=auxiliary_mod_dirs
+    )
     reporter.progress(1, 1)
     reporter.result(f"Found {len(matched_paths)} matching mods from database.")
     if missing_guids:
@@ -216,15 +218,27 @@ def copy_cards_to_output(card_paths, output_card_dir, reporter=None):
     reporter.result(f"Copied {len(card_paths)} cards to output directory.")
 
 
-def transfer_depend_mods_to_output(depend_mod_paths, game_mods_dir, output_mods_dir, is_move_mode, reporter=None):
+def transfer_depend_mods_to_output(depend_mod_paths, roots, output_mods_dir, is_move_mode, reporter=None):
     reporter = reporter or WorkflowReporter()
     action = "Move" if is_move_mode else "Copy"
     action_done = "Moved" if is_move_mode else "Copied"
-    transfer = move_zipmods_preserving_tree if is_move_mode else copy_zipmods_preserving_tree
+    transfer = shutil.move if is_move_mode else shutil.copy2
+    output_root = Path(output_mods_dir)
+    used_targets: set[Path] = set()
     reporter.title(f"{action} required mods")
     for index, depend_mod_path in enumerate(sorted(depend_mod_paths), start=1):
         reporter.progress(index, len(depend_mod_paths))
-        transfer({depend_mod_path}, game_mods_dir, output_mods_dir)
+        path = Path(depend_mod_path)
+        root = next(root for root in roots if root in path.parents)
+        target = output_root / path.relative_to(root)
+        available_target = target
+        suffix = 1
+        while available_target in used_targets:
+            available_target = target.with_stem(f"{target.stem}_{suffix}")
+            suffix += 1
+        available_target.parent.mkdir(parents=True, exist_ok=True)
+        transfer(path, available_target)
+        used_targets.add(available_target)
     reporter.result(f"{action_done} {len(depend_mod_paths)} mods to output directory.")
 
 

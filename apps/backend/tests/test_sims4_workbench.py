@@ -4,6 +4,7 @@ import io
 import json
 import struct
 import sys
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -105,6 +106,9 @@ def test_export_sims4_package_lod0_fbx_uses_collision_safe_folder(tmp_path: Path
     assert first["data"]["rle2_resource_count"] == 2
     assert first["data"]["skipped_non_lod0_count"] == 3
     assert first["data"]["removed_untextured_triangle_count"] == 500
+    assert first["data"]["tangent_space_model_count"] == 0
+    assert first["data"]["exports"][0]["tangent_space_rebuilt"] is False
+    assert "未配置 Blender" in first["message"]
     assert Path(first["data"]["output_dir"]).name == "Sample_Dress_lod0_fbx"
     assert Path(second["data"]["output_dir"]).name == "Sample_Dress_lod0_fbx_2"
     assert Path(first["data"]["exports"][0]["path"]).is_file()
@@ -306,6 +310,13 @@ def test_bake_t_pose_with_blender_exports_mesh_without_skin(tmp_path: Path) -> N
                             "reverse_duplicate_ambiguous_groups": 1,
                             "reverse_duplicate_material_mismatch_groups": 0,
                             "reverse_duplicate_multi_face_groups": 0,
+                            "tangent_space_rebuilt": True,
+                            "tangent_space_verified": True,
+                            "tangent_space_normals_rebuilt": False,
+                            "tangent_uv_layers": [
+                                {"name": "UVChannel_1", "vector_count": 600, "invalid_count": 0},
+                                {"name": "UVChannel_2", "vector_count": 600, "invalid_count": 0},
+                            ],
                         }
                     ]
                 }
@@ -332,7 +343,42 @@ def test_bake_t_pose_with_blender_exports_mesh_without_skin(tmp_path: Path) -> N
     assert exported["reverse_duplicate_ambiguous_groups"] == 1
     assert exported["skeleton_bones"] == 0
     assert exported["weighted_bones"] == 0
+    assert exported["tangent_space_rebuilt"] is True
+    assert exported["tangent_space_verified"] is True
+    assert len(exported["tangent_uv_layers"]) == 2
+    assert manifest["tangent_space_model_count"] == 1
     assert manifest["rigged_model_count"] == 0
     assert manifest["t_pose_model_count"] == 1
     assert manifest["t_pose_bake"]["final_bones"] == 0
     assert not work_dir.exists()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_blender_processes_unskinned_exports_and_requires_tangent_verification(
+    tmp_path: Path, verified: bool,
+) -> None:
+    model = tmp_path / "static.fbx"
+    model.write_bytes(b"original")
+    manifest = {"exports": [{"file": model.name}], "limitations": []}
+
+    def fake_run(command, **_kwargs):
+        jobs = json.loads(Path(command[command.index("--jobs") + 1]).read_text(encoding="utf-8"))
+        assert jobs == [{"fbx_path": str(model), "skin_path": ""}]
+        Path(command[command.index("--result") + 1]).write_text(json.dumps({"results": [{
+            "ok": True, "fbx_path": str(model), "t_pose_baked": False,
+            "tangent_space_rebuilt": True, "tangent_space_verified": verified,
+            "tangent_uv_layers": [{"name": "UV1", "vector_count": 3, "invalid_count": 0}],
+        }]}), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with patch.object(sims4_workbench.subprocess, "run", side_effect=fake_run):
+        if verified:
+            sims4_workbench._bake_t_pose_with_blender(tmp_path / "blender.exe", tmp_path, manifest)
+            assert manifest["tangent_space_model_count"] == 1
+            assert manifest["t_pose_model_count"] == 0
+            saved = json.loads((tmp_path / "extraction_manifest.json").read_text(encoding="utf-8"))
+            assert saved["exports"][0]["tangent_space_verified"] is True
+        else:
+            with pytest.raises(RuntimeError, match="切线空间重建和验证"):
+                sims4_workbench._bake_t_pose_with_blender(tmp_path / "blender.exe", tmp_path, manifest)
+            assert not (tmp_path / "extraction_manifest.json").exists()

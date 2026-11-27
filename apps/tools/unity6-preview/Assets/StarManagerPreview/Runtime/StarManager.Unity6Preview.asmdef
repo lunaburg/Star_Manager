@@ -1,0 +1,6 @@
+{
+  "name": "StarManager.Unity6Preview",
+  "rootNamespace": "StarManager.Unity6Preview",
+  "references": ["StarManager.HS2Shaders"],
+  "autoReferenced": true
+}

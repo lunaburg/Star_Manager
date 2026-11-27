@@ -6,6 +6,8 @@ import binascii
 import json
 import mimetypes
 import os
+import select
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -16,8 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from bridge import SUPPORTED_TASK_TYPES, create_health_payload, task_store
-from star_manager.core.coordinate_card import find_png_end
-from star_manager.core.scene_card import inspect_scene_card_file
+from star_manager.services.update_maintenance import update_maintenance
+from star_manager.core.scene_card import find_png_end_in_file, scene_card_cover_end
 from star_manager.services.achievements import (
     achievement_status,
     record_achievement_event,
@@ -26,7 +28,6 @@ from star_manager.services.achievements import (
 )
 from star_manager.services.card_database import card_database_status
 from star_manager.services.card_library import (
-    DEFAULT_CARD_PREVIEW_DIR,
     analyze_duplicate_character_cards,
     assess_character_card_folder_changes,
     build_clothes_card_tree,
@@ -43,7 +44,7 @@ from star_manager.services.card_library import (
     list_character_cards,
     list_scene_cards,
     list_character_card_tags,
-    normalize_card_preview,
+    prune_legacy_card_previews,
     replace_character_card_cover,
     rename_character_card_directory,
     resolve_card_file,
@@ -51,7 +52,6 @@ from star_manager.services.card_library import (
     resolve_scene_file,
     validate_coordinate_root,
     validate_scene_root,
-    SCENE_CARD_SIZE,
     set_character_card_as_navi,
     set_character_card_favorite,
     set_character_card_rating,
@@ -67,6 +67,7 @@ from star_manager.services.mod_database import (
     ensure_mod_item_thumbnail,
     export_zipmod_item_thumbnail,
     import_zipmod_item_thumbnail,
+    index_imported_zipmods,
     index_single_zipmod,
     cleanup_duplicate_zipmods,
     delete_mod_item,
@@ -93,6 +94,7 @@ from star_manager.services.mod_database import (
     zipmod_unity3d_diagnostics,
 )
 from star_manager.services.mod_database_queries import (
+    ItemQueryCancelled,
     find_zipmod_paths_by_guid,
     hydrate_current_game_state_thumbnails,
 )
@@ -114,6 +116,7 @@ from star_manager.services.model_preview import (
     prepare_workbench_model_preview,
     prepare_workbench_thumbnail_preview,
 )
+from star_manager.services.unity_preview import prepare_unity_item_preview
 from star_manager.services.plugin_library import list_bepinex_plugin_files, scan_bepinex_plugins, set_bepinex_plugin_enabled
 from star_manager.services.game_special_settings import get_game_special_settings, set_game_special_setting
 from star_manager.services.sims4_workbench import export_sims4_package_lod0_fbx
@@ -132,10 +135,19 @@ from star_manager.services.pending_deletes import (
     start_pending_delete_worker,
 )
 from star_manager.services.mod_database_assets import retry_pending_deletes
+from star_manager.services.mod_database_core import read_auxiliary_mod_dirs
 
 
-def _index_restored_zipmod(game_dir: str, restored_path: str) -> dict:
-    """Re-index a restored archive using the complete single-zipmod contract."""
+def _index_restored_zipmod(game_dir: str, restored_path: str, auxiliary_mod_dirs: tuple[str, ...] = ()) -> dict:
+    """Refresh the restored GUID, preserving an existing primary in a shared library."""
+    if auxiliary_mod_dirs:
+        return index_imported_zipmods(
+            Path(game_dir),
+            DEFAULT_DB_PATH,
+            DEFAULT_THUMBNAIL_DIR,
+            [Path(restored_path)],
+            auxiliary_mod_dirs=auxiliary_mod_dirs,
+        )
     return index_single_zipmod(
         Path(game_dir),
         DEFAULT_DB_PATH,
@@ -231,6 +243,13 @@ def hydrate_game_context_thumbnails(
 
 class RequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        with update_maintenance.operation() as allowed:
+            if not allowed:
+                self.send_json({"ok": False, "error": "正在准备重启"}, status=503)
+                return
+            self._handle_GET()
+
+    def _handle_GET(self) -> None:
         parsed_url = urlparse(self.path)
         route = parsed_url.path
         if route == "/health":
@@ -312,8 +331,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         if route == "/mods/database/changes":
             query = parse_qs(parsed_url.query)
-            game_dir = unquote((query.get("game_dir") or [""])[0])
-            self.send_json({"ok": True, "data": assess_database_changes(game_dir)})
+            game_dir = (query.get("game_dir") or [""])[0]
+            auxiliary_mod_dirs = query.get("auxiliary_mod_dir", [])
+            try:
+                changes = assess_database_changes(game_dir, auxiliary_mod_dirs=auxiliary_mod_dirs)
+            except (OSError, ValueError) as error:
+                self.send_json({"ok": False, "error": str(error)}, status=400)
+                return
+            self.send_json({"ok": True, "data": changes})
             return
 
         if route == "/cards/database":
@@ -419,10 +444,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                     offset=offset,
                     limit=limit,
                     author=author,
+                    author_missing=query.get("author_missing", [""])[0].lower() in {"1", "true"},
                     status=status,
                     usage=usage,
                     guid=guid,
                     zipmod_id=zipmod_id,
+                    sort_by=query.get("sort_by", ["guid"])[0],
+                    sort_order=query.get("sort_order", ["asc"])[0],
+                    mod_type=query.get("mod_type", [""])[0],
                 ),
             })
             return
@@ -500,15 +529,22 @@ class RequestHandler(BaseHTTPRequestHandler):
             locate_slot = query.get("locate_slot", [""])[0]
             locate_local_slot = query.get("locate_local_slot", [""])[0]
             include_total = (query.get("include_total", ["1"])[0] or "1").strip().lower() not in {"0", "false", "no"}
-            self.send_json({
-                "ok": True,
-                "data": list_mod_items(
+            def item_client_disconnected() -> bool:
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+                except OSError:
+                    return True
+
+            try:
+                data = list_mod_items(
                     offset=offset,
                     limit=limit,
                     zipmod_id=zipmod_id,
                     search=search,
                     kind=kind,
                     author=author,
+                    author_missing=query.get("author_missing", [""])[0].lower() in {"1", "true"},
                     status=status,
                     usage=usage,
                     source=source,
@@ -518,8 +554,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                     locate_guid=locate_guid,
                     locate_slot=locate_slot,
                     locate_local_slot=locate_local_slot,
-                ),
-            })
+                    cancel_check=item_client_disconnected,
+                )
+                self.send_json({"ok": True, "data": data})
+            except (ItemQueryCancelled, BrokenPipeError, ConnectionResetError):
+                # Closing an obsolete viewport request is an expected read
+                # cancellation, not a backend error or a task to retry.
+                return
             return
 
         if route.startswith("/mods/zipmods/") and route.endswith("/diagnostics"):
@@ -625,7 +666,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed_url.query)
             game_dir = unquote((query.get("game_dir") or [""])[0])
             relative_path = unquote((query.get("path") or [""])[0])
-            original_cover = (query.get("original") or [""])[0] == "1"
             try:
                 valid, root, root_error = validate_coordinate_root(game_dir)
                 if not valid:
@@ -635,20 +675,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 # card envelope just to decide whether a PNG may be shown;
                 # the detail endpoint performs the full AIS_Clothes parse on
                 # demand after the user opens one card.
-                if original_cover:
-                    stat = card_path.stat()
-                    card_data = card_path.read_bytes()
-                    png_end = find_png_end(card_data)
-                    self.send_bytes(
-                        card_data[:png_end],
-                        "image/png",
-                        etag=f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}-cover-{png_end:x}"',
-                        modified_at=stat.st_mtime,
-                    )
-                    return
-                preview_path = normalize_card_preview(card_path)
-                allowed_root = DEFAULT_CARD_PREVIEW_DIR if preview_path != card_path else root
-                self.send_file(str(preview_path), allowed_root)
+                self.send_card_cover(card_path)
             except (OSError, ValueError) as error:
                 self.send_json({"ok": False, "error": str(error)}, status=404)
             return
@@ -687,28 +714,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed_url.query)
             game_dir = unquote((query.get("game_dir") or [""])[0])
             relative_path = unquote((query.get("path") or [""])[0])
-            original_cover = (query.get("original") or [""])[0] == "1"
             try:
                 valid, root, root_error = validate_scene_root(game_dir)
                 if not valid:
                     raise ValueError(root_error or "Scene-card image not found.")
                 card_path = resolve_scene_file(root, relative_path)
-                if inspect_scene_card_file(card_path) is None:
-                    raise ValueError("Scene-card image not found.")
-                if original_cover:
-                    stat = card_path.stat()
-                    card_data = card_path.read_bytes()
-                    png_end = find_png_end(card_data)
-                    self.send_bytes(
-                        card_data[:png_end],
-                        "image/png",
-                        etag=f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}-cover-{png_end:x}"',
-                        modified_at=stat.st_mtime,
-                    )
-                    return
-                preview_path = normalize_card_preview(card_path, size=SCENE_CARD_SIZE)
-                allowed_root = DEFAULT_CARD_PREVIEW_DIR if preview_path != card_path else root
-                self.send_file(str(preview_path), allowed_root)
+                self.send_card_cover(card_path, require_scene_marker=True)
             except (OSError, ValueError) as error:
                 self.send_json({"ok": False, "error": str(error)}, status=404)
             return
@@ -791,24 +802,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed_url.query)
             game_dir = unquote((query.get("game_dir") or [""])[0])
             relative_path = unquote((query.get("path") or [""])[0])
-            original_cover = (query.get("original") or [""])[0] == "1"
             root = get_card_root(game_dir)
             try:
                 card_path = resolve_card_file(root, relative_path)
-                if original_cover:
-                    stat = card_path.stat()
-                    card_data = card_path.read_bytes()
-                    png_end = find_png_end(card_data)
-                    self.send_bytes(
-                        card_data[:png_end],
-                        "image/png",
-                        etag=f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}-cover-{png_end:x}"',
-                        modified_at=stat.st_mtime,
-                    )
-                    return
-                preview_path = normalize_card_preview(card_path)
-                allowed_root = DEFAULT_CARD_PREVIEW_DIR if preview_path != card_path else root
-                self.send_file(str(preview_path), allowed_root)
+                self.send_card_cover(card_path)
             except (OSError, ValueError) as error:
                 self.send_json({"ok": False, "error": str(error)}, status=404)
             return
@@ -838,6 +835,19 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         route = urlparse(self.path).path
+        if route in {"/app/prepare-update", "/app/cancel-update"}:
+            self.read_json_body()
+            result = update_maintenance.prepare(task_store.list_tasks) if route.endswith("prepare-update") else update_maintenance.cancel()
+            self.send_json(result)
+            return
+        with update_maintenance.operation() as allowed:
+            if not allowed:
+                self.send_json({"ok": False, "error": "正在准备重启"}, status=503)
+                return
+            self._handle_POST()
+
+    def _handle_POST(self) -> None:
+        route = urlparse(self.path).path
         body = self.read_json_body()
 
         if route == "/trash/empty":
@@ -858,7 +868,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     restored_path = str(result.get("restored_path") or "").strip()
                     if game_dir and restored_path:
                         try:
-                            result["index"] = _index_restored_zipmod(game_dir, restored_path)
+                            auxiliary_mod_dirs = ()
+                            if body.get("game_dir") and Path(str(body["game_dir"])).resolve() == Path(game_dir).resolve():
+                                auxiliary_mod_dirs = read_auxiliary_mod_dirs(body)
+                            result["index"] = _index_restored_zipmod(game_dir, restored_path, auxiliary_mod_dirs)
                         except (OSError, ValueError, sqlite3.Error) as error:
                             result["index_warning"] = f"模组已恢复，但索引更新失败：{error}"
                 self.send_json(result, status=200 if result.get("ok") else 400)
@@ -1111,7 +1124,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 repair_count = (
                     len(result.get("moved") or [])
                     + len(result.get("copied") or [])
-                    + len(result.get("repacked") or [])
+                    + (0 if result.get("recovered") else len(result.get("repacked") or []))
                 )
                 record_achievement_event("repairs", repair_count, f"unity3d:{zipmod_id}:{reference_path}")
             self.send_json(result, status=200 if result.get("ok") else 400)
@@ -1151,6 +1164,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                         pass
             if result.get("ok"):
                 record_achievement_event("repairs", 1, f"thumbnail:{item_id}:{result.get('image_path', '')}")
+            self.send_json(result, status=200 if result.get("ok") else 400)
+            return
+
+        if route.startswith("/mods/items/") and route.endswith("/unity-preview"):
+            item_id = self.parse_route_item_id(route, "/mods/items/", "/unity-preview")
+            if item_id is None:
+                self.send_json({"ok": False, "error": "无效物品 ID"}, status=400)
+                return
+            result = prepare_unity_item_preview(item_id)
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 
@@ -1326,6 +1348,25 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_card_cover(self, card_path: Path, *, require_scene_marker: bool = False) -> None:
+        with card_path.open("rb") as file:
+            stat = os.fstat(file.fileno())
+            png_end = (
+                scene_card_cover_end(card_path, stat, file=file)
+                if require_scene_marker else find_png_end_in_file(file, stat.st_size)
+            )
+            if png_end is None:
+                raise ValueError("Scene-card image not found.")
+            etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}-cover-{png_end:x}"'
+            if self.headers.get("if-none-match") == etag:
+                self.send_bytes(b"", "image/png", etag=etag)
+                return
+            file.seek(0)
+            cover = file.read(png_end)
+            if len(cover) != png_end:
+                raise ValueError("PNG cover is truncated.")
+        self.send_bytes(cover, "image/png", etag=etag, modified_at=stat.st_mtime)
+
     def send_bytes(
         self,
         body: bytes,
@@ -1391,10 +1432,14 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    from star_manager.services.runtime_migration import finish_runtime_import
+
+    finish_runtime_import()
     port = int(os.environ.get("STAR_MANAGER_BACKEND_PORT", "8765"))
     server = ThreadingHTTPServer(("127.0.0.1", port), RequestHandler)
     start_parent_watchdog(server)
     start_pending_delete_worker()
+    threading.Thread(target=prune_legacy_card_previews, name="card-preview-cleanup", daemon=True).start()
     print(f"Star_Manager backend listening on http://127.0.0.1:{port}", flush=True)
     server.serve_forever()
 

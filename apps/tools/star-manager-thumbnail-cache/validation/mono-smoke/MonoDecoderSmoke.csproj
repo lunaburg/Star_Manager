@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../ThumbnailImageDecoder.cs" Link="ThumbnailImageDecoder.cs" />
+    <Compile Include="../../WicThumbnailDecoder.cs" Link="WicThumbnailDecoder.cs" />
+  </ItemGroup>
+</Project>

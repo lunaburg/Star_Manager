@@ -43,7 +43,7 @@ character_card_dependencies.mod_item_id -> mod_items.id ON DELETE SET NULL
 前端启动后会调用：
 
 ```text
-GET /mods/database/changes?game_dir=<game_dir>
+GET /mods/database/changes?game_dir=<game_dir>&auxiliary_mod_dir=<directory1>&auxiliary_mod_dir=<directory2>
 ```
 
 后端由 `server.py` 转发到 `assess_database_changes()`。该函数同时检测 zipmod 和角色卡文件变化，并返回是否需要重建、建议动作和变化统计。
@@ -57,13 +57,32 @@ AUTO_REBUILD_MAX_RATIO = 0.05
 
 如果总变化数不超过 200，且变化比例不超过 5%，前端会自动提交 `build_mod_database` 任务并使用 `mode = "incremental"`。否则只提示用户手动重建。
 
+## 数据库与构建器版本（2026-11-07）
+
+当前构建器版本为 `3`，新增工作室模组类型。版本 `2`、版本 `1` 和无版本旧库均需全量重建。分类规则见[工作室模组](mod_database_design.md#工作室模组2026-11-25构建器版本-3)和[模组类型入库](mod_database_design.md#模组类型入库2026-11-07构建器版本-2)。下述“初始版本 1”保留首次接入记录。
+
+**问题背景与根因**：旧建库只比较文件签名；构建逻辑更新后，未变化的 zipmod、原版资源和人物卡仍可能复用旧索引，无法要求一次完整重解析。
+
+**版本约定**：代码常量 `mod_database_core.DATABASE_BUILDER_VERSION` 是当前构建器版本，初始为字符串 `1`；`database_metadata.database_version` 是数据库上一次成功全量构建的版本。新库、旧库缺少该键或全量构建尚未完成时为空，均不等于构建器版本。需要全库重解析的扫描、解析或索引规则变化时递增构建器版本；应用发布版本与此版本独立。`init_db()` 的增列/建表迁移和单模组索引不写入此版本，不能把旧内容误标为当前。
+
+**检测与 UI**：状态接口和变动检测返回 `database_version`、`builder_version`、`requires_full_rebuild`。已有库不匹配时，变动检测在遍历文件前直接返回 `needs_rebuild = true`、`recommended_action = manual_full_rebuild`、`required_build_mode = full`、`reason = database_version_mismatch`；不执行自动增量。界面提示“数据库版本不一致，请全量重建数据库”，全局按钮变为“全量重建数据库”，悬停可查看两个版本。用户点击后开始任务，不因启动检查直接执行全库扫描。
+
+**后端强制规则**：`build_database()` 自行检查版本，即使请求传 `mode = incremental`，不匹配也提升为 `full`，向原版资源、manifest、物品解析、provider 索引传递全量模式，不复用未变化文件的解析结果。任务统计返回实际 `mode`、`requested_mode`、`previous_database_version`、`database_version`、`builder_version` 和 `rebuild_reason`。版本一致时保留原来的增量检测和无变化快速路径。
+
+**成功与失败边界**：开始全量构建前清空数据库的有效版本，失败/中断后仍要求全量重试。直接调用 `build_database()` 时，模组及原版索引全部完成后写入当前版本；统一 `build_mod_database` 任务使用 `finalize_version = false` 延迟提交，随后按实际 `full` 模式重建人物卡、丢弃旧的 `card_changes` 快速路径，两个阶段均成功后才写入版本。单模组索引仍只处理目标文件，保留原版本，不能代替全量重建。仅修改应用代码和隔离测试库，本次未执行用户真实数据库全量重建。
+
+**验证结果**：`test_database_versions.py` 的 9 项覆盖缺库、旧库初始化、版本缺失/过旧/过新/非法、提前检测、未变文件强制重解析、原版全量模式、匹配后的增量复用、单模组不升级、全量失败重试、人物卡全量传递及失败不提交版本。连同建库任务计时、线程数、可见性、单模组、原版、人物卡和查询回归共 60 项通过；前端版本提示/提交/按钮实际模板的 4 项及既有回归共 95 项通过；生产构建通过。前端以 Vue SSR/隔离函数验证，未进行完整 Electron 实机窗口操作。
+
 ## zipmod 变动判定
 
 检测时扫描当前游戏目录：
 
 ```text
 <game_dir>/mods/**/*.zipmod
+<auxiliary_mod_dir>/**/*.zipmod
 ```
+
+各目录的扫描结果进入同一组主模组、重复模组和 Unity3D 提供者记录。路径重叠时同一文件只计一次，并优先采用相对于游戏 `mods` 的路径。移除一个目录后，建库只移出已经不在任何扫描目录下的记录，文件保留在原位置。附属目录暂时不可读时，建库会报错并保留已有模组记录。诊断与预览通过库中记录的 HS2 目录查找游戏原版资源。
 
 对每个文件记录：
 
@@ -87,7 +106,7 @@ modified_at
 
 增量建库不是简单清空数据库后全量写入。当前流程会尽量复用未变化 zipmod 的旧数据：
 
-1. 扫描 `mods/**/*.zipmod`。
+1. 递归扫描游戏 `mods` 和已配置的附属模组目录。
 2. 对每个 zipmod 比较 `file_size` 和 `modified_at`。
 3. 如果文件未变且旧记录不是 `stale`，复用数据库中的 manifest 数据，不重新读取 manifest，也不重新解析 CSV。
 4. 如果文件新增或修改，读取 `manifest.xml`，并加入变化集合。
@@ -99,6 +118,7 @@ modified_at
 10. 回填 `zipmods.item_count` 和 zipmod 级 Unity3D 汇总状态。
 11. 删除本轮未见到的旧 zipmod 记录。
 12. 更新 `database_metadata.last_built_at`。
+13. 按 GUID 与现有只读云端索引比对，刷新模组“公开 / 私有”标记；本地文件无变化的快速路径也执行此步骤，以反映云端索引变化。云端索引不可用时保留已有标记，详细规则见[模组数据库设计](mod_database_design.md#建库后的公开--私有标记2026-10-20)。
 
 ### 缩略图失败不触发模组物品重解析
 
@@ -111,6 +131,24 @@ modified_at
 - **变更背景**：增量建库原先会把 CSV 解析器版本变化视为所有 zipmod 的物品重解析条件。
 - **调整**：移除 `mod_item_parser_version` 的比较和写入逻辑；解析器版本变化本身不再加入 `replaced_item_guids`。
 - **适用边界**：模组文件发生变化、执行全量建库或 Unity3D 提供者索引变化时，仍按对应条件重新解析物品。
+
+此处移除的是旧的专用 `mod_item_parser_version` 机制；2026-11-07 起，统一的数据库/构建器版本不一致会强制全量，见上文。
+
+## 外部模组导入定向索引（2026-11-14）
+
+**问题背景与根因**：`import_external_zipmods` 复制文件后调用全库 `build_database(mode="incremental")`；即使只导入一个包，也要检查原版资源、枚举所有 zipmod 并更新所有 GUID 组。重复版本替换/清理后可能再次执行同样流程，末尾的人物卡增量建库又枚举整个卡库。旧库版本不匹配时，这个隐含调用还会升级为全量重建。
+
+**解决方案**：导入改用 `index_imported_zipmods()`。按本次复制路径取得 GUID，只读取这些 GUID 在数据库中已知的主包和重复包；保留原主包，随后沿用原有完整度/版本分析和回收站替换策略。物品只解析新增、签名变化、主路径变化或资源提供者变化所影响的主包，保留其他物品 ID 和缩略图结果。无需扫描原版资源、枚举 `mods/**/*.zipmod`、清空全库重复表或删除未见记录。
+
+Unity3D 提供者刷新新增 `scope_paths`：只移除本次 GUID 范围中退役的包，保留其他提供者；以变动的资源键查询现有物品引用，必要时重新解析实际引用这些资源的其他主包。重复决策完成后，仍用相同 GUID 范围同步提供者，不再触发第二次全库建库。`unity3d_provider_archives.guid` 增加普通 SQLite 索引，避免每个导入 GUID 都扫描该表。
+
+人物卡阶段传入明确的 `target_card_paths` 和 `affected_mod_guids`，仅处理导入的人物卡与数据库内引用相关 GUID 的卡片。它不枚举卡库，不把范围外的卡标为 stale，不将尚未完整回填的全库标签缓存标记为已完成；没有相关卡时直接结束。服装卡仍沿用既有导入目录和按需读取行为。任务进度按复制、首次索引、重复比较、提供者同步和人物卡更新递增；结果新增 `database_stats`、`final_database_stats`、`card_stats` 和 `timings.import_total_ms`。
+
+**版本与扫描边界**：该流程与单模组索引一致，不提交或清空 `database_version`；旧库仍保留明确的全量重建提示。它以当前游戏已建数据库为基础，只负责导入涉及的变动，不承担发现其他未入库文件或其他外部删除/修改的全库检查；这些仍由启动变动检测或手动重建处理。不新增持久化缓存文件。
+
+**验证结果**：新增 `test_external_import_index.py` 的 5 项回归覆盖无全库扫描/裁剪、旧版本保留、原主包与物品 ID 保留、重复清理后的提供者回收、共享资源消费者刷新、真实导入任务版本提升及进度、人物卡局部依赖重连和无关卡/标签边界。原导入、人物卡、版本、线程数、可见性、单包、原版资源、远端补全与桥接回归通过。`test_mod_database_assets.py` 为 58/65，通过隔离进程仅替换回原 `refresh_unity3d_provider_index()` 后仍为相同 7 项 Unity3D 状态/文案失败，属于现有资源可读性规则与旧断言不一致；本次不改变该规则。
+
+`apps/scripts/benchmark_external_import.py` 使用临时目录/SQLite，建立 1,000 个只有 manifest/CSV 的小 zipmod 后导入 1 个包，3 轮中位数：原全库增量索引 **319.99ms**，定向索引 **27.78ms**。两条路径均校验最终 1,001 个包和物品；测量只代表扫描/写入开销，不含真实 Unity3D/缩略图解码、人物卡或游戏环境实机耗时。生产构建、Python 编译及 diff 检查通过。
 
 ## 新增文件处理
 

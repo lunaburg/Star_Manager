@@ -121,6 +121,55 @@ D:\Workspace\Star_workspace\B002\abdata\chara\yukilat\yukilat_B002_1.unity3d.pre
 
 离线直接调用 `Bit_B` 或把文件缓冲区传给它不能完成解密。`Bit_A` 需要 UnityPlayer 运行环境，说明这类资源通常是在游戏运行时被还原，而不是一个简单的命令行 XOR 操作。
 
+#### `sakuraba_scfy_hair_mesh` 的压缩前缀重建（2026-11-18）
+
+本次单文件验证发现：部分 Bit 样本虽然不能通过删除标记解码，但受保护区间只覆盖标准 LZMA 流中可由共同元数据重新编码的前段。符合以下全部条件时，可以重建压缩字节，不必执行插件或取得目标文件的完整正常原件。本例不是恢复 Bit 密钥，也不能据此认定所有 Bit 文件都适用。
+
+输入为用户下载目录中的 `sakuraba_scfy_hair_mesh.unity3d`，SHA-256 为 `e52cb12dc2479fb496e802974247b80fd002a710ac3c06a5d8e43519c346d0dd`。结构证据如下：
+
+- UnityFS 6 / Unity `2018.2.21f1`，物理长度 `3,865,350`，声明长度 `3,865,294`。
+- 单个 LZMA 块，解压大小 `9,044,584`；SerializedFile / `.resS` 节点大小分别为 `2,753,048` / `6,291,536`，CAB 为 `e3faecb0dd3a79f43d91545a9b3c7e0e`。
+- 物理偏移 `144..159` 为已知 16 字节标记；移除它后，需重建的压缩数据区间为规范化文件的 `160..287`，共 128 字节。文件末尾还有额外 40 字节，与此前 40 字节完全重复；移除后长度恰好回到声明边界。
+- LZMA 属性为 `5d 00 00 08 00`，即 `dict_size=524288, lc=3, lp=0, pb=2`。只向解码器提供保护区间之前的字节，就能可靠取得 SerializedFile 最初 12 字节：`metadata_size=70,397`、`file_size=2,753,048`、格式 `17`，因此数据起点可确定为 `70,432`。
+
+参考查找先查本地 SQLite：无 `guid=scfy_hair`，67,830 条 provider 索引中也无 scfy 路径；187 个非 stale 且实际存在的同作者包含 258 个 Unity3D，未找到同路径或同 CAB。采用实际验证可读的同作者参考 `[sakuraba]白天鹅之梦23-12-S02_hair.zipmod` 中的 `sakuraba_23-12-S02_hair_mesh.unity3d`，GUID `23-12-S02_hair`，Unity `2018.2.21f1`，资源 SHA-256 为 `191ac88ed42da9489cabb4dda21787d0a44552866fb460b618044aaa54eca794`；其初始 MonoScript TypeTree 可提供共同的元数据前缀，不能替代目标 Mesh、纹理或对象表。
+
+将参考前缀中的 SerializedFile 头改为上述可确定的目标字段，枚举 TypeTree 数 `1..48`，按同参数重新编码 LZMA。只有 `type_count=17` 的候选能在仅替换上述 128 个压缩字节后，完整解压目标原有压缩流，并通过元数据边界和全部对象读取检查。附带的三个小 `*_hair_tex` 包也能用相应公共 Texture2D 元数据压缩前缀完整解码，为固定 128 字节改写边界提供对照；这些分析中的贴图包不是本次用户交付目标。
+
+输出及复现/验证报告在 `apps/artifacts/sakuraba-scfy-recovery-20261118/`：
+
+```text
+sakuraba_scfy_hair_mesh.decrypted.unity3d
+SHA-256: f81d0fb71a3c657ab61ff5d0343c1d22fafc07d05949930e02f6df09ab8a493e
+```
+
+UnityPy 严格读取与独立 AssetStudio helper 均取得相同的 105 个对象和 PathID；3/3 张 Texture2D 解码成功，Mesh 的 25,808 个顶点、77,556 个索引可读取，352 个本地 PPtr 无悬空引用，39 个 Transform 的父子关系双向一致。Build Target 为 19，CSV `MainData=scfy_hair` 对应容器 `assets/sakuraba/山川风月头发/scfy_hair.prefab`。LZMA 完整到达 EOF，解压长度准确且无剩余压缩字节；128 字节之外的规范化内容逐字节保持不变，没有零填充。原始输入哈希复验未变。
+
+该结果证明内部资源的静态可读性；尚未进行 HS2 游戏内 prefab 实例化，也没有目标的完整未保护原件可作逐字节比较。如果未保护压缩前段不能给出可靠头字段、公共元数据前缀不匹配、完整解压/EOF/对象范围不通过，必须停止该重建路径；不能把本例前缀或其他发型的对象数据直接套给未知资源。
+
+#### 第八期移植头发批量恢复与打包（2026-11-18）
+
+用户随后要求处理整个 `[Sakuraba]第八期移植头发` 目录。实际有 7 个 Unity3D：上述 scfy Mesh、wyly/yysy Mesh、三者各自的 tex，以及 `sakuraba_gifthair1.unity3d`。
+
+前 6 个均符合相同的 Bit/LZMA 边界：移除物理偏移 144 的 16 字节标记，重建规范化偏移 `160..287`，移除末尾重复 40 字节。wyly/yysy Mesh 在保护区间前只能可靠解出 SerializedFile 头的 11 字节；其中 metadata/file size 仍完整可读，版本 17 和数据起点候选由同 Unity 版本参考提出，随后通过完整解压、EOF、元数据/对象边界和双解析器验证。小 tex 的数据起点必须保留最低 `4096`，不能只将 metadata 末尾按 16 字节对齐。
+
+产物位于 `apps/artifacts/sakuraba-hair-batch-20261118/`，脚本为该目录的 `recover_and_package.py`：
+
+| 原资源 | 恢复 SHA-256 | 对象 / 纹理 |
+| --- | --- | --- |
+| `sakuraba_scfy_hair_mesh` | `f81d0fb71a3c657ab61ff5d0343c1d22fafc07d05949930e02f6df09ab8a493e` | 105 / 3 |
+| `sakuraba_scfy_hair_tex` | `f7814bb9ff8e5c710f4e00d41329a3d23440cf4add81b90f077d8fd9f1553571` | 2 / 1 |
+| `sakuraba_wyly_hair_mesh` | `f2bcfccc8f3e98e3e0eee99af08c14159afd91259d1bcccf4af322ea99661ca0` | 140 / 3 |
+| `sakuraba_wyly_hair_tex` | `757442a8cb0217afd0a6489cb2ecc737d6aa045e88a7c8bf174dc091d0856e6b` | 2 / 1 |
+| `sakuraba_yysy_hair_mesh` | `61cf1482962ab1b50bca163d32a1873dd7adb95ab46a1471d8bd6c2c4cfe7c7f` | 99 / 3 |
+| `sakuraba_yysy_hair_tex` | `9e4c60258ec95bbf5b5e5b20b43ad46130a4804bd1a8895821fd969c47bd838a` | 2 / 1 |
+
+6 个文件共 350 个对象、12 张纹理，均通过 UnityPy 严格读取、全部纹理解码和独立 AssetStudio 的对象/PathID 复核。3 个 Mesh 分别为 25,808 / 34,048 / 24,344 个顶点，索引范围、Transform 父子双向引用、本地 PPtr、Renderer/Mesh/骨骼/材质引用检查通过。没有零填充，也没有运行 Bit 插件。
+
+按各自原 zipmod 的 CSV 引用，把恢复字节以原文件名写入 `abdata/chara/sakuraba/`，生成 `[sakuraba]scfy_hair.recovered.zipmod`、`[sakuraba]wyly_hair.recovered.zipmod`、`[sakuraba]yysy_hair.recovered.zipmod`。原 manifest/GUID/CSV 字节保留，ZIP CRC 与包内资源哈希通过，MainData 与实际 prefab、TexD/C 与实际纹理名称一致。原目录没有三个 CSV 引用的 `*_hair_thumb.unity3d`，本地资源索引也无对应来源，因此报告明确保留缺失状态，没有拿其他贴图充当原缩略图。目录内额外的 `ao_head_00.csv`、`fo_top_00.csv` 指向未提供的 `sakuraba_wyly.unity3d` 服装/头部资源，不属于这四个配套 zipmod，未混入头发包。
+
+第 7 个 `sakuraba_gifthair1.unity3d` 的头为 `UFES2022`，SHA-256 为 `c35ea0251d2c14aad52acdd0c9819bc4d56f9f79583d84781c7ae9ccbd70fae5`，没有明文 UnityFS/CAB/版本或上述 Bit/LZMA 特征，不能套用前缀重建。其配套 manifest 的作者实际为 `SPMod`、GUID `sakuraba_gifthair1`；数据库无同 GUID/路径，100 个实际存在的 SPMod 包中的 212 个 Unity3D 均为标准 UnityFS，未找到目标对照。当前没有经过验证的 UFES 解码方式或对应正常原件，故不输出假恢复文件/包。全部验证为静态资源读取和打包验证，尚未进行游戏内实例化测试。
+
 ### 4. XT 四字节标记与循环 XOR
 
 XT 的一类资源不保留明文 `UnityFS` 文件头，常见特征为：
@@ -224,7 +273,7 @@ UnityPy 验证结果为 `5291` 个对象全部读取成功、`30/30` 张 Texture
 4. **精确符合已分析的无原件 profile**：按该 profile 的 bootstrap、固定错位和结构约束重建，并显式报告无法唯一恢复的尾部字节；哈希不同或任一结构条件不符时重新分析。
 5. **只有偏移或少数字段损坏**：只修复被格式或日志证据唯一确定的字段，例如 `0x0BE0 -> 0x1000` 或 Build Target 端序，不做大范围猜测。
 6. **SerializedFile 元数据损坏但主体可识别**：仅使用 Unity revision 和 TypeTree 指纹均匹配的正常模板，修复后重新检查全部对象范围。
-7. **属于 Bit 二次保护且没有正常原件**：不要用其他发型、generic placeholder 或 24-5 文件替换 Mesh/角色包。必须在隔离的 Unity 环境中让插件运行，或取得对应的正常原件。
+7. **属于 Bit 二次保护且没有正常原件**：不要用其他发型、generic placeholder 或 24-5 文件替换 Mesh/角色包。只有符合上述 scfy 压缩前缀重建的完整结构和验证条件时，才可沿该路径恢复；否则必须在隔离的 Unity 环境中让插件运行，或取得对应的正常原件。
 
 ### 未知加密方式的参考模组查询
 
@@ -678,7 +727,7 @@ MikkTSpace tangent/binormal。
 E:\download\南海二次加密\yu_decrypted
 ```
 
-仍缺少可靠原件或隔离运行条件的文件包括 `scfy`、`wyly`、`yysy` 相关资源。详细清单保存在该输出目录的 `restore_report.json` 中。
+该次历史批处理仍缺少可靠原件或隔离运行条件的文件包括 `scfy`、`wyly`、`yysy` 相关资源。详细清单保存在该输出目录的 `restore_report.json` 中。2026-11-18 的单独 scfy Mesh 压缩前缀重建已通过静态读取验证，见上方新增案例；这不代表历史批处理的其余文件已经恢复。
 
 ## `wen` 恢复资源的 zipmod 打包结果
 
@@ -732,3 +781,13 @@ mask[i] = encrypted[i] XOR plain[i]  (0 <= i < 529)
 - 该结论依赖同 GUID、同资源路径且文件主体逐字节相同的明文对照，适用于本次 `nikki120` 样本和具备相同 NB 结构的文件。
 - 对未知 NB 文件，必须先确认 `NB` 头、固定 `529` 字节边界和未改写的后缀；不能仅凭文件名或作者名复制掩码。
 - 该恢复只去除已确认的外层前缀保护，不替代 UnityPy/AssetStudio 对象、纹理、引用和游戏内实例化验证。
+
+### `wentiannv` 缺少同资源对照时的恢复
+
+`wen天女兽.zipmod` 的 `NB...759` 变体从偏移 `529` 起保留可与正常包对齐的 TypeTree。通过两个同 Unity revision 的正常资源分别验证对齐，可以从目标推导循环 XOR 并重建标准 UnityFS 头。实测条件、复现步骤和未登记资源的缺失引用见技能中的案例。[NB 前缀恢复](../skills/mod-unity3d-decryption/references/nb-prefix-recovery.md)
+
+## wen 的 NB 与 MB 批量恢复（2026-11-19）
+
+6 个 `NB...756` 资源按目标各自的 TypeTree 对齐恢复，确认数据块可能从物理偏移 `168` 或 `169` 起。[NB 前缀恢复](../skills/mod-unity3d-decryption/references/nb-prefix-recovery.md#nb756-批量验证2026-11-19)
+
+穆笙清使用 MB 包裹，从物理偏移 `296` 保留首个 Texture2D TypeTree 后段。用两份正常对照重建 SerializedFile，再用目标原对象表和贴图流封装为 UnityFS。包内缺失的同源细节纹理由纵情补入。验证边界与停止条件见技能案例。[MB 包裹恢复](../skills/mod-unity3d-decryption/references/mb-wrapper-recovery.md)

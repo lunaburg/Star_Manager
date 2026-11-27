@@ -1,11 +1,16 @@
+import io
 import sys
 import sqlite3
 import struct
 import unittest
 import zipfile
 import zlib
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -133,6 +138,69 @@ class Unity3dCompressionTests(unittest.TestCase):
 
 
 class ThumbnailDiagnosticTests(unittest.TestCase):
+    def test_thumbnail_rebuild_removes_old_files_and_keeps_shared_image(self):
+        def png(color):
+            buffer = io.BytesIO()
+            Image.new("RGB", (4, 4), color).save(buffer, format="PNG")
+            return buffer.getvalue()
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mods = root / "mods"
+            mods.mkdir()
+            archive_path = mods / "test.zipmod"
+            db_path = root / "items.sqlite"
+            thumbs = root / "thumbnails"
+            csv_path = "abdata/list/characustom/sample.csv"
+            shared_stem = "1_preview-" + "a" * 32
+            orphan_stem = "1_preview-" + "b" * 32
+            thumb_dir = "thumbnail/star_manager"
+            shared = f"abdata/{thumb_dir}/{shared_stem}.png"
+            orphan = f"abdata/{thumb_dir}/{orphan_stem}.png"
+            csv = SAMPLE_CSV.replace("chara/sample/thumb.unity3d,thumb", f"{thumb_dir},{shared_stem}")
+            csv += csv.splitlines()[-1].replace("1,210,", "2,210,", 1) + "\r\n"
+            _write_deflated_zipmod(archive_path, {
+                "manifest.xml": "<manifest><guid>sample.guid</guid><name>Sample</name><version>1</version></manifest>",
+                csv_path: csv, shared: png("red"), orphan: png("yellow"),
+            })
+            build_database(root, db_path, thumbs, worker_count=1)
+            with closing(sqlite3.connect(db_path)) as conn:
+                item_id, old_cache = conn.execute(
+                    "SELECT id, thumbnail_cache_path FROM mod_items WHERE item_id='1'"
+                ).fetchone()
+                sibling_cache = Path(conn.execute(
+                    "SELECT thumbnail_cache_path FROM mod_items WHERE item_id='2'"
+                ).fetchone()[0])
+            orphan_cache = mod_database_assets.thumbnail_cache_path(thumbs, "sample.guid", "1", thumb_dir, orphan_stem)
+            orphan_cache.parent.mkdir(parents=True, exist_ok=True)
+            orphan_cache.write_bytes(png("yellow"))
+            image = root / "new.png"
+            image.write_bytes(png("blue"))
+            import_image = mod_database_assets.import_zipmod_item_thumbnail
+            first = import_image(item_id, str(image), db_path, thumbs)
+            self.assertTrue(first["ok"], first)
+            self.assertFalse(Path(old_cache).exists())
+            self.assertFalse(orphan_cache.exists())
+            self.assertEqual(sibling_cache.read_bytes(), png("red"))
+            with zipfile.ZipFile(archive_path) as archive:
+                self.assertNotIn(orphan, archive.namelist())
+                self.assertEqual(archive.read(shared), png("red"))
+
+            first_cache = Path(first["item"]["thumbnail_cache_path"])
+            before = archive_path.read_bytes()
+            image.write_bytes(png("green"))
+            with patch.object(mod_database_assets, "write_thumbnail_png", side_effect=PermissionError("blocked")):
+                self.assertFalse(import_image(item_id, str(image), db_path, thumbs)["ok"])
+            self.assertEqual(archive_path.read_bytes(), before)
+            self.assertEqual(first_cache.read_bytes(), png("blue"))
+
+            second = import_image(item_id, str(image), db_path, thumbs)
+            self.assertTrue(second["ok"], second)
+            self.assertFalse(first_cache.exists())
+            with zipfile.ZipFile(archive_path) as archive:
+                self.assertNotIn(first["image_path"], archive.namelist())
+                self.assertEqual(archive.read(second["image_path"]), png("green"))
+
     def test_extracts_thumbnail_from_other_zipmod_provider(self):
         class FakeBundle:
             def write_thumbnail(self, thumb_tex, output_path):
@@ -507,7 +575,7 @@ class CsvEncodingTests(unittest.TestCase):
         self.assertEqual((item.studio_group_id, item.studio_group_name), ("2828", "KKY Mods"))
         self.assertEqual((item.studio_category_id, item.studio_category_name), ("15", "Skyboxes"))
 
-    def test_studio_item_skips_thumbnail_extraction(self):
+    def test_studio_item_rejects_malformed_png_without_thumbnail_diagnostic(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             zipmod_path = root / "studio-item.zipmod"

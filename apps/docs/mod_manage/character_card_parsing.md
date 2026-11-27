@@ -161,6 +161,14 @@ UniversalAutoResolver（UAR）模组记录。它只列出带 `ModID` 的模组�
 确实声明了某一模组，应直接读取卡片 PNG 的 `KKEx` UAR 记录，并与游戏状态采集时的
 `resolverRecords` 对照；游戏运行时列表本身不是卡片依赖清单。
 
+### 人物卡解码模组依赖
+
+人物卡的 `KKEx` 插件条目 `com.deathweasel.bepinex.uncensorselector` 可保存 `BodyGUID`、`PenisGUID` 和 `BallsGUID`。解析器读取明确保存的非空 GUID。显示开关不影响已保存的资源依赖。
+
+资源 GUID 按部位匹配本地索引中解码 zipmod 的 `manifest.xml`，分别对应 `KK_UncensorSelector` 下的 `body`、`penis` 和 `balls` 条目。人物卡记录保存资源 GUID，匹配结果提供实际包 GUID 和包 ID。未找到唯一提供者时保留资源 GUID 并显示未匹配。远端索引按包 GUID 查询，因此未匹配的解码资源不参与远端补全。
+
+人物卡索引记录独立的依赖解析版本。旧库首次增量更新会重新解析已有卡片，完成后才写入该版本。模组变动后可直接用已缓存的资源 GUID 重新关联。已匹配的包按「身体与肌肤」类型进入便携依赖包，多个资源共用的 zipmod 只复制一次。未匹配的资源 GUID 记录在导出清单的 `missing_uncensor_guids`。
+
 ## Verified bone and texture storage in one HS2 character card
 
 The following findings were verified against the standalone card with id

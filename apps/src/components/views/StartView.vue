@@ -1,6 +1,4 @@
 <script setup>
-import launcherArtwork from "../../assets/start-launcher-artwork.png";
-
 const { ctx } = defineProps({
   ctx: { type: Object, required: true }
 });
@@ -74,17 +72,17 @@ const { ctx } = defineProps({
                         :key="plugin.key"
                         class="start-plugin-row"
                         :class="{ unavailable: !plugin.installed, special: plugin.kind === 'special' }"
-                        :title="plugin.itemError || plugin.relativePath"
+                        :title="plugin.itemError || plugin.actualPath || plugin.relativePath"
                       >
                         <div class="start-plugin-copy">
                           <strong>{{ plugin.label }}</strong>
                         </div>
                         <div class="start-plugin-status">
-                          <span>{{ !ctx.paths.gameDir ? "未选择目录" : plugin.itemError ? "不可用" : !plugin.installed ? "未安装" : plugin.busy ? "处理中…" : plugin.enabled ? "启用" : "禁用" }}</span>
+                          <span v-if="!ctx.paths.gameDir || plugin.itemError || !plugin.installed || plugin.busy">{{ !ctx.paths.gameDir ? "未选择目录" : plugin.itemError ? "不可用" : !plugin.installed ? "未安装" : "处理中…" }}</span>
                           <button
                             type="button"
                             class="switch-button"
-                            :disabled="!ctx.paths.gameDir || !plugin.installed || plugin.busy || ctx.startPluginSettings.loading"
+                            :disabled="!ctx.paths.gameDir || !plugin.installed || plugin.itemError || plugin.busy || ctx.startPluginSettings.loading"
                             :aria-label="plugin.label + (plugin.enabled ? '：禁用' : '：启用')"
                             @click="ctx.toggleStartPlugin(plugin)"
                           ><span class="switch" :class="{ on: plugin.enabled }"></span></button>
@@ -100,7 +98,7 @@ const { ctx } = defineProps({
               </section>
 
               <section class="panel launcher-card">
-                <img :src="launcherArtwork" alt="Star Manager 樱花街景插画">
+                <img :src="ctx.startCoverSource" alt="开始页封面" @error="ctx.handleStartCoverError">
               </section>
 
               <aside class="panel">

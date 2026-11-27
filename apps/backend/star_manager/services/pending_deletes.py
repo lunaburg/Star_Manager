@@ -129,7 +129,11 @@ def start_pending_delete_worker() -> None:
             try:
                 from star_manager.services.mod_database_assets import retry_pending_deletes
 
-                retry_pending_deletes()
+                from star_manager.services.update_maintenance import update_maintenance
+
+                with update_maintenance.operation() as allowed:
+                    if allowed:
+                        retry_pending_deletes()
             except Exception as error:  # keep the backend alive if a retry is malformed
                 print(f"Pending deletion retry failed: {error}", flush=True)
 

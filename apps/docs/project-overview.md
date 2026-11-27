@@ -43,6 +43,8 @@ Repository root is reserved for repository-level files such as `README.md`, `AGE
 
 `apps/backend/runtime/`, `apps/dist/`, `apps/build/`, and `apps/release/` are generated or environment-specific outputs. Do not treat runtime thumbnails, card previews, or SQLite files as source of truth.
 
+`apps/tools/unity6-preview/` contains the Unity 6 Windows x64 / Built-in / D3D11 preview project used by the Electron item tools. It renders shaders from the original resources, with an optional Standard approximation, and retains minimal HS2 data receivers, default clothes compositing and explicit hair inputs. The current Player is built into `apps/build/unity6-preview-builtin/`. Real D3D11 rendering and preview session reuse have been verified; exact game-image parity has not. See [Unity 6 原生预览器](unity6-native-preview.md).
+
 ## Runtime Architecture
 
 ```text
@@ -259,6 +261,7 @@ Select one Sims 4 Package
 -> decode RLE2 textures and remove fully transparent triangles
 -> optionally use Blender plus the bundled 165-bone TS4 template to bake HS2-aligned T-Pose and translate both level arm chains slightly toward the torso
 -> remove skeleton/weights and export collision-safe static FBX + textures
+-> after pose/duplicate cleanup, rebuild and binary-verify tangent/binormal layers for every UV channel; models without skin data also use this stage
 ```
 
 ## Commands

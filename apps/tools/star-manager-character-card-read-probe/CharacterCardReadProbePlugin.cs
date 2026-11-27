@@ -26,18 +26,23 @@ namespace StarManager.CharacterCardReadProbe
     {
         public const string PluginGuid = "star.manager.charactercardreadprobe";
         public const string PluginName = "Star Manager Character Card Read Probe";
-        public const string PluginVersion = "0.2.0";
+        public const string PluginVersion = "0.3.2";
 
         internal static CharacterCardReadProbePlugin Instance { get; private set; }
 
         private ConfigEntry<bool> captureSceneAfterLoad;
         private ConfigEntry<bool> captureMethodState;
         private ConfigEntry<bool> traceAssetBundleLoads;
+        private ConfigEntry<bool> traceCharacterCardDirectory;
+        private ConfigEntry<bool> autoTraceCharacterCardDirectory;
         private ConfigEntry<KeyboardShortcut> snapshotHotkey;
         private ConfigEntry<string> outputPath;
         private ConfigEntry<int> port;
         private Harmony harmony;
         private CardReadAudit audit;
+        private DirectoryTraceState directoryTrace;
+        private AutomaticDirectoryTrace automaticDirectoryTrace;
+        private int mainThreadId;
         private CharacterCardReadProbeServer server;
         private readonly List<ScheduledCapture> scheduledCaptures = new List<ScheduledCapture>();
         private int snapshotRequested;
@@ -46,6 +51,7 @@ namespace StarManager.CharacterCardReadProbe
         private void Awake()
         {
             Instance = this;
+            mainThreadId = Thread.CurrentThread.ManagedThreadId;
             captureSceneAfterLoad = Config.Bind(
                 "Capture",
                 "CaptureSceneAfterLoad",
@@ -63,6 +69,18 @@ namespace StarManager.CharacterCardReadProbe
                 "TraceAssetBundleLoads",
                 false,
                 "Trace AssetBundle asset-load method calls. This can be very verbose and is disabled by default."
+            );
+            traceCharacterCardDirectory = Config.Bind(
+                "Capture",
+                "TraceCharacterCardDirectory",
+                true,
+                "Enable character-card directory tracing."
+            );
+            autoTraceCharacterCardDirectory = Config.Bind(
+                "Capture",
+                "AutoTraceCharacterCardDirectory",
+                true,
+                "Automatically record character-card list activity and slow frames."
             );
             snapshotHotkey = Config.Bind(
                 "Capture",
@@ -84,12 +102,19 @@ namespace StarManager.CharacterCardReadProbe
             );
 
             audit = new CardReadAudit(Logger, ResolveOutputPath(outputPath.Value));
+            directoryTrace = new DirectoryTraceState();
+            automaticDirectoryTrace = new AutomaticDirectoryTrace(() => Time.frameCount, audit.Record);
             Logger.LogInfo("Initializing independent character-card read probe.");
 
             var targets = new List<MethodBase>();
+            var directoryTargets = new List<MethodBase>();
             try
             {
                 targets = CardReadProbePatches.TargetMethods().ToList();
+                directoryTargets = DirectoryTracePatches.TargetMethods()
+                    .Concat(DirectoryTracePngResultPatches.TargetMethods())
+                    .Distinct()
+                    .ToList();
             }
             catch (Exception exception)
             {
@@ -111,6 +136,7 @@ namespace StarManager.CharacterCardReadProbe
             {
                 audit.RecordSession(
                     targets,
+                    directoryTargets,
                     GetLoadedPlugins(),
                     PluginCallbackObserver.DescribeTargets()
                 );
@@ -126,7 +152,10 @@ namespace StarManager.CharacterCardReadProbe
                     Logger,
                     port.Value,
                     audit,
-                    RequestSceneSnapshot
+                    RequestSceneSnapshot,
+                    StartDirectoryTrace,
+                    StopDirectoryTrace,
+                    GetDirectoryTraceStatus
                 );
                 server.Start();
                 Logger.LogInfo(
@@ -143,6 +172,11 @@ namespace StarManager.CharacterCardReadProbe
 
         private void Update()
         {
+            if (automaticDirectoryTrace.IsActive)
+            {
+                // The current Update has the frame interval for the work done in the prior frame.
+                automaticDirectoryTrace.Advance(Time.frameCount, Time.unscaledDeltaTime * 1000d);
+            }
             frame++;
             if (snapshotHotkey.Value.IsDown())
             {
@@ -187,6 +221,8 @@ namespace StarManager.CharacterCardReadProbe
 
             try
             {
+                // Keep directory-load accounting independent from detailed ChaFile inspection.
+                directoryTrace?.ObserveCardMethod(method, invocation, args, exception);
                 Dictionary<string, object> record = new Dictionary<string, object>
                 {
                     ["recordType"] = "method_call",
@@ -245,6 +281,110 @@ namespace StarManager.CharacterCardReadProbe
         internal bool ShouldTraceAssetBundleLoads()
         {
             return traceAssetBundleLoads != null && traceAssetBundleLoads.Value;
+        }
+
+        internal bool ShouldTraceCharacterCardDirectory()
+        {
+            return traceCharacterCardDirectory != null && traceCharacterCardDirectory.Value;
+        }
+
+        internal DirectoryProbeInvocation BeginDirectoryTraceMethod(
+            MethodBase method,
+            object instance,
+            object[] args
+        )
+        {
+            if (!ShouldTraceCharacterCardDirectory())
+            {
+                return default;
+            }
+
+            var automatic = autoTraceCharacterCardDirectory.Value
+                && Thread.CurrentThread.ManagedThreadId == mainThreadId
+                    ? automaticDirectoryTrace.Begin(method.Name, args)
+                    : default;
+            return new DirectoryProbeInvocation(directoryTrace.Begin(method, instance, args), automatic);
+        }
+
+        internal void CompleteDirectoryTraceMethod(
+            DirectoryProbeInvocation invocation,
+            object result,
+            Exception exception
+        )
+        {
+            automaticDirectoryTrace.Complete(invocation.Automatic, result);
+            directoryTrace.Complete(invocation.Manual, result, exception);
+        }
+
+        private string StartDirectoryTrace()
+        {
+            if (!ShouldTraceCharacterCardDirectory())
+            {
+                return JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    ["accepted"] = false,
+                    ["error"] = "TraceCharacterCardDirectory is disabled in the plugin configuration.",
+                });
+            }
+
+            Dictionary<string, object> state = directoryTrace.Start();
+            if (state.ContainsKey("alreadyActive"))
+            {
+                return JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    ["accepted"] = false,
+                    ["error"] = "A directory trace is already active.",
+                    ["trace"] = state,
+                });
+            }
+            audit?.Record(new Dictionary<string, object>
+            {
+                ["recordType"] = "directory_trace_event",
+                ["utc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                ["event"] = "started",
+                ["traceId"] = state["traceId"],
+            });
+            return JsonUtil.Serialize(new Dictionary<string, object>
+            {
+                ["accepted"] = true,
+                ["trace"] = state,
+            });
+        }
+
+        private string StopDirectoryTrace()
+        {
+            DirectoryTraceResult result = directoryTrace.Stop();
+            if (result == null)
+            {
+                return JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    ["accepted"] = false,
+                    ["error"] = "No active directory trace.",
+                });
+            }
+
+            Dictionary<string, object> summary = result.ToDictionary();
+            audit?.Record(new Dictionary<string, object>
+            {
+                ["recordType"] = "directory_trace_event",
+                ["utc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                ["event"] = "stopped",
+                ["traceId"] = result.TraceId,
+                ["durationMs"] = result.DurationMs,
+            });
+            audit?.Record(summary);
+            return JsonUtil.Serialize(new Dictionary<string, object>
+            {
+                ["accepted"] = true,
+                ["trace"] = summary,
+            });
+        }
+
+        private Dictionary<string, object> GetDirectoryTraceStatus()
+        {
+            return directoryTrace == null
+                ? new Dictionary<string, object> { ["enabled"] = false, ["active"] = false }
+                : directoryTrace.Status(ShouldTraceCharacterCardDirectory());
         }
 
         internal bool ConfiguredCaptureMethodState()
@@ -463,6 +603,7 @@ namespace StarManager.CharacterCardReadProbe
 
         private void OnDestroy()
         {
+            automaticDirectoryTrace?.Flush("shutdown");
             if (server != null)
             {
                 server.Stop();
@@ -490,6 +631,18 @@ namespace StarManager.CharacterCardReadProbe
                 DueFrame = dueFrame;
                 Trigger = trigger;
             }
+        }
+    }
+
+    internal readonly struct DirectoryProbeInvocation
+    {
+        internal readonly DirectoryTraceInvocation Manual;
+        internal readonly AutomaticDirectoryInvocation Automatic;
+
+        internal DirectoryProbeInvocation(DirectoryTraceInvocation manual, AutomaticDirectoryInvocation automatic)
+        {
+            Manual = manual;
+            Automatic = automatic;
         }
     }
 
@@ -911,6 +1064,738 @@ namespace StarManager.CharacterCardReadProbe
         }
     }
 
+    internal sealed class DirectoryTraceInvocation
+    {
+        internal readonly long StartTimestamp;
+        internal readonly MethodBase Method;
+        internal readonly object Instance;
+        internal readonly object[] Arguments;
+        internal readonly string TraceId;
+
+        internal DirectoryTraceInvocation(
+            long startTimestamp,
+            MethodBase method,
+            object instance,
+            object[] arguments,
+            string traceId
+        )
+        {
+            StartTimestamp = startTimestamp;
+            Method = method;
+            Instance = instance;
+            Arguments = arguments;
+            TraceId = traceId;
+        }
+    }
+
+    internal sealed class DirectoryTraceResult
+    {
+        internal string TraceId;
+        internal string StartedUtc;
+        internal string StoppedUtc;
+        internal double DurationMs;
+        internal long TotalCards;
+        internal long CreateListCalls;
+        internal double CreateListMs;
+        internal long VisibleRows;
+        internal long ListItemCalls;
+        internal long PngCalls;
+        internal long PngBytes;
+        internal double PngDecodeMs;
+        internal long TextureApplyCalls;
+        internal long TextureApplyBytes;
+        internal double TextureApplyMs;
+        internal long FullChaFileLoadCalls;
+        internal Dictionary<string, object> CardLoadMethods;
+        internal long GcBefore;
+        internal long GcAfter;
+        internal Dictionary<string, long> OperationCalls;
+
+        internal Dictionary<string, object> ToDictionary()
+        {
+            return new Dictionary<string, object>
+            {
+                ["recordType"] = "directory_trace",
+                ["traceId"] = TraceId,
+                ["startedUtc"] = StartedUtc,
+                ["stoppedUtc"] = StoppedUtc,
+                ["durationMs"] = DurationMs,
+                ["totalCards"] = TotalCards,
+                ["createListCalls"] = CreateListCalls,
+                ["createListMs"] = CreateListMs,
+                ["visibleRows"] = VisibleRows,
+                ["listItemCalls"] = ListItemCalls,
+                ["pngCalls"] = PngCalls,
+                ["pngBytes"] = PngBytes,
+                ["pngDecodeMs"] = PngDecodeMs,
+                ["textureApplyCalls"] = TextureApplyCalls,
+                ["textureApplyBytes"] = TextureApplyBytes,
+                ["textureApplyMs"] = TextureApplyMs,
+                ["fullChaFileLoadCalls"] = FullChaFileLoadCalls,
+                ["cardLoadMethods"] = CardLoadMethods,
+                ["gcBefore"] = GcBefore,
+                ["gcAfter"] = GcAfter,
+                ["gcDelta"] = GcAfter - GcBefore,
+                ["operationCalls"] = OperationCalls,
+            };
+        }
+    }
+
+    internal sealed class DirectoryTraceState
+    {
+        private readonly object sync = new object();
+        private long traceSequence;
+        private volatile TraceCounters active;
+        private DirectoryTraceResult last;
+
+        internal Dictionary<string, object> Start()
+        {
+            lock (sync)
+            {
+                if (active != null)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["alreadyActive"] = true,
+                        ["traceId"] = active.TraceId,
+                        ["startedUtc"] = active.StartedUtc,
+                    };
+                }
+
+                string traceId = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ", CultureInfo.InvariantCulture)
+                    + "-" + Interlocked.Increment(ref traceSequence).ToString(CultureInfo.InvariantCulture);
+                active = new TraceCounters
+                {
+                    TraceId = traceId,
+                    StartedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                    StartTimestamp = Stopwatch.GetTimestamp(),
+                    GcBefore = GC.GetTotalMemory(false),
+                    OperationCalls = new Dictionary<string, long>(StringComparer.Ordinal),
+                    CardLoadMethods = new Dictionary<string, TraceCounters.CardLoadStats>(StringComparer.Ordinal),
+                };
+                return new Dictionary<string, object>
+                {
+                    ["traceId"] = active.TraceId,
+                    ["startedUtc"] = active.StartedUtc,
+                };
+            }
+        }
+
+        internal DirectoryTraceResult Stop()
+        {
+            lock (sync)
+            {
+                if (active == null)
+                {
+                    return null;
+                }
+
+                TraceCounters counters = active;
+                active = null;
+                last = counters.ToResult();
+                return last;
+            }
+        }
+
+        internal DirectoryTraceInvocation Begin(MethodBase method, object instance, object[] args)
+        {
+            if (active == null)
+            {
+                return null;
+            }
+
+            lock (sync)
+            {
+                if (active == null || method == null)
+                {
+                    return null;
+                }
+
+                return new DirectoryTraceInvocation(
+                    Stopwatch.GetTimestamp(),
+                    method,
+                    instance,
+                    args,
+                    active.TraceId
+                );
+            }
+        }
+
+        internal void Complete(DirectoryTraceInvocation invocation, object result, Exception exception)
+        {
+            if (invocation == null)
+            {
+                return;
+            }
+
+            double durationMs = ElapsedMilliseconds(invocation.StartTimestamp);
+            string operation = OperationName(invocation.Method);
+            lock (sync)
+            {
+                if (active == null || !string.Equals(active.TraceId, invocation.TraceId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                active.AddOperation(operation, durationMs, invocation, result, exception);
+            }
+        }
+
+        internal void ObserveCardMethod(
+            MethodBase method,
+            MethodInvocation invocation,
+            object[] args,
+            Exception exception
+        )
+        {
+            string methodName = method == null ? "" : method.Name;
+            if (string.IsNullOrEmpty(methodName))
+            {
+                return;
+            }
+
+            if (!string.Equals(methodName, "LoadFile", StringComparison.Ordinal)
+                && !string.Equals(methodName, "LoadFileLimited", StringComparison.Ordinal)
+                && !string.Equals(methodName, "LoadCharaFile", StringComparison.Ordinal)
+                && !string.Equals(methodName, "LoadFromBytes", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            double durationMs = invocation == null ? 0d : ElapsedMilliseconds(invocation.StartTimestamp);
+            lock (sync)
+            {
+                if (active != null && method != null)
+                {
+                    active.AddCardMethod(
+                        method,
+                        durationMs,
+                        Thread.CurrentThread.ManagedThreadId,
+                        args,
+                        exception != null
+                    );
+                }
+            }
+        }
+
+        internal Dictionary<string, object> Status(bool enabled)
+        {
+            lock (sync)
+            {
+                var status = new Dictionary<string, object>
+                {
+                    ["enabled"] = enabled,
+                    ["active"] = active != null,
+                };
+                if (active != null)
+                {
+                    status["traceId"] = active.TraceId;
+                    status["startedUtc"] = active.StartedUtc;
+                    status["elapsedMs"] = ElapsedMilliseconds(active.StartTimestamp);
+                }
+                if (last != null)
+                {
+                    status["lastTraceId"] = last.TraceId;
+                    status["lastStoppedUtc"] = last.StoppedUtc;
+                }
+                return status;
+            }
+        }
+
+        private static string OperationName(MethodBase method)
+        {
+            if (method == null)
+            {
+                return "unknown";
+            }
+            return (method.DeclaringType == null ? "" : method.DeclaringType.Name + ".") + method.Name;
+        }
+
+        private static double ElapsedMilliseconds(long startTimestamp)
+        {
+            return Math.Round(
+                (Stopwatch.GetTimestamp() - startTimestamp) * 1000d / Stopwatch.Frequency,
+                3
+            );
+        }
+
+        private sealed class TraceCounters
+        {
+            internal string TraceId;
+            internal string StartedUtc;
+            internal long StartTimestamp;
+            internal long TotalCards;
+            internal long CreateListCalls;
+            internal double CreateListMs;
+            internal long VisibleRows;
+            internal long ListItemCalls;
+            internal long PngCalls;
+            internal long PngBytes;
+            internal double PngDecodeMs;
+            internal long TextureApplyCalls;
+            internal long TextureApplyBytes;
+            internal double TextureApplyMs;
+            internal long FullChaFileLoadCalls;
+            internal long GcBefore;
+            internal Dictionary<string, long> OperationCalls;
+            internal Dictionary<string, CardLoadStats> CardLoadMethods;
+
+            internal void AddCardMethod(
+                MethodBase method,
+                double durationMs,
+                int threadId,
+                object[] args,
+                bool threw
+            )
+            {
+                string key;
+                try
+                {
+                    key = method.ToString();
+                }
+                catch
+                {
+                    key = OperationName(method);
+                }
+
+                if (string.IsNullOrEmpty(key))
+                {
+                    key = OperationName(method);
+                }
+
+                CardLoadStats stats;
+                if (!CardLoadMethods.TryGetValue(key, out stats))
+                {
+                    stats = new CardLoadStats();
+                    CardLoadMethods[key] = stats;
+                }
+
+                FullChaFileLoadCalls++;
+                stats.Count++;
+                stats.TotalMs += durationMs;
+                stats.MaxMs = Math.Max(stats.MaxMs, durationMs);
+                stats.ThreadIds.Add(threadId);
+                if (threw)
+                {
+                    stats.ThrowCount++;
+                }
+                if (stats.ArgumentSample == null)
+                {
+                    stats.ArgumentSample = DirectoryTraceValue.DescribeArguments(args);
+                }
+            }
+
+            internal void AddOperation(
+                string operation,
+                double durationMs,
+                DirectoryTraceInvocation invocation,
+                object result,
+                Exception exception
+            )
+            {
+                long count;
+                OperationCalls.TryGetValue(operation, out count);
+                OperationCalls[operation] = count + 1;
+
+                string methodName = invocation.Method == null ? "" : invocation.Method.Name;
+                if (string.Equals(methodName, "CreateList", StringComparison.Ordinal))
+                {
+                    CreateListCalls++;
+                    CreateListMs += durationMs;
+                    long countFromArguments = DirectoryTraceValue.FindCardCount(invocation.Instance, invocation.Arguments, result);
+                    if (countFromArguments > 0)
+                    {
+                        TotalCards = countFromArguments;
+                    }
+                }
+                else if (string.Equals(methodName, "SetData", StringComparison.Ordinal))
+                {
+                    VisibleRows++;
+                }
+                else if (string.Equals(methodName, "NewListViewItem", StringComparison.Ordinal)
+                    || string.Equals(methodName, "InitListViewAndSize", StringComparison.Ordinal)
+                    || string.Equals(methodName, "ReSetListItemCount", StringComparison.Ordinal)
+                    || string.Equals(methodName, "ResetListItemCount", StringComparison.Ordinal))
+                {
+                    ListItemCalls++;
+                }
+                else if (string.Equals(methodName, "LoadPngBytes", StringComparison.Ordinal))
+                {
+                    PngCalls++;
+                    PngDecodeMs += durationMs;
+                    PngBytes += DirectoryTraceValue.FindByteLength(result);
+                }
+                else if (string.Equals(methodName, "ChangeTextureFromByte", StringComparison.Ordinal))
+                {
+                    TextureApplyCalls++;
+                    TextureApplyMs += durationMs;
+                    TextureApplyBytes += DirectoryTraceValue.FindByteLength(invocation.Arguments);
+                }
+            }
+
+            internal DirectoryTraceResult ToResult()
+            {
+                return new DirectoryTraceResult
+                {
+                    TraceId = TraceId,
+                    StartedUtc = StartedUtc,
+                    StoppedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                    DurationMs = ElapsedMilliseconds(StartTimestamp),
+                    TotalCards = TotalCards,
+                    CreateListCalls = CreateListCalls,
+                    CreateListMs = Math.Round(CreateListMs, 3),
+                    VisibleRows = VisibleRows,
+                    ListItemCalls = ListItemCalls,
+                    PngCalls = PngCalls,
+                    PngBytes = PngBytes,
+                    PngDecodeMs = Math.Round(PngDecodeMs, 3),
+                    TextureApplyCalls = TextureApplyCalls,
+                    TextureApplyBytes = TextureApplyBytes,
+                    TextureApplyMs = Math.Round(TextureApplyMs, 3),
+                    FullChaFileLoadCalls = FullChaFileLoadCalls,
+                    CardLoadMethods = CardLoadMethods
+                        .OrderByDescending(item => item.Value.TotalMs)
+                        .ToDictionary(
+                            item => item.Key,
+                            item => (object)item.Value.ToDictionary(),
+                            StringComparer.Ordinal
+                        ),
+                    GcBefore = GcBefore,
+                    GcAfter = GC.GetTotalMemory(false),
+                    OperationCalls = new Dictionary<string, long>(OperationCalls),
+                };
+            }
+
+            internal sealed class CardLoadStats
+            {
+                internal long Count;
+                internal long ThrowCount;
+                internal double TotalMs;
+                internal double MaxMs;
+                internal readonly HashSet<int> ThreadIds = new HashSet<int>();
+                internal List<object> ArgumentSample;
+
+                internal Dictionary<string, object> ToDictionary()
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["count"] = Count,
+                        ["throwCount"] = ThrowCount,
+                        ["totalMs"] = Math.Round(TotalMs, 3),
+                        ["avgMs"] = Count == 0 ? 0d : Math.Round(TotalMs / Count, 3),
+                        ["maxMs"] = Math.Round(MaxMs, 3),
+                        ["threadIds"] = ThreadIds.OrderBy(item => item).ToList(),
+                        ["argumentSample"] = ArgumentSample ?? new List<object>(),
+                    };
+                }
+            }
+        }
+
+        private sealed class DirectoryTraceValue
+        {
+            internal static long FindCardCount(object instance, object[] args, object result)
+            {
+                foreach (object value in args ?? new object[0])
+                {
+                    long count = Count(value);
+                    if (count > 0)
+                    {
+                        return count;
+                    }
+                }
+
+                long resultCount = Count(result);
+                if (resultCount > 0)
+                {
+                    return resultCount;
+                }
+
+                foreach (string memberName in new[] { "list", "listInfo", "fileInfo", "fileInfos", "infos", "data" })
+                {
+                    long count = Count(ReflectionValue.Read(instance, memberName));
+                    if (count > 0)
+                    {
+                        return count;
+                    }
+                }
+                return 0;
+            }
+
+            internal static long FindByteLength(object value)
+            {
+                if (value is byte[] bytes)
+                {
+                    return bytes.Length;
+                }
+                return 0;
+            }
+
+            internal static long FindByteLength(object[] values)
+            {
+                long total = 0;
+                foreach (object value in values ?? new object[0])
+                {
+                    total += FindByteLength(value);
+                }
+                return total;
+            }
+
+            internal static List<object> DescribeArguments(object[] args)
+            {
+                var output = new List<object>();
+                foreach (object value in args ?? new object[0])
+                {
+                    if (value == null)
+                    {
+                        output.Add(null);
+                    }
+                    else if (value is string text)
+                    {
+                        output.Add(text.Length > 260 ? text.Substring(0, 260) : text);
+                    }
+                    else if (value is byte[] bytes)
+                    {
+                        output.Add(new Dictionary<string, object>
+                        {
+                            ["type"] = "System.Byte[]",
+                            ["length"] = bytes.Length,
+                        });
+                    }
+                    else if (value.GetType().IsPrimitive || value is Enum)
+                    {
+                        output.Add(value is Enum
+                            ? value.ToString()
+                            : Convert.ToString(value, CultureInfo.InvariantCulture));
+                    }
+                    else
+                    {
+                        output.Add(new Dictionary<string, object>
+                        {
+                            ["type"] = value.GetType().FullName,
+                        });
+                    }
+
+                    if (output.Count >= 8)
+                    {
+                        break;
+                    }
+                }
+                return output;
+            }
+
+            private static long Count(object value)
+            {
+                if (value == null || value is string || value is byte[])
+                {
+                    return 0;
+                }
+                if (value is Array array)
+                {
+                    return array.Length;
+                }
+                if (value is ICollection collection)
+                {
+                    return collection.Count;
+                }
+                return 0;
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class DirectoryTracePatches
+    {
+        internal static IEnumerable<MethodBase> TargetMethods()
+        {
+            var targets = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+            {
+                ["CharaCustom.CustomCharaScrollController"] = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "CreateList", "OnUpdate",
+                },
+                ["CharaCustom.CustomCharaScrollViewInfo"] = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "SetData",
+                },
+                ["PngFile"] = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "LoadPngBytes",
+                },
+                ["PngAssist"] = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "ChangeTextureFromByte",
+                },
+                ["SuperScrollView.LoopListView2"] = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "InitListViewAndSize", "ReSetListItemCount", "ResetListItemCount", "NewListViewItem",
+                },
+            };
+            var seen = new HashSet<MethodBase>();
+            foreach (KeyValuePair<string, HashSet<string>> target in targets)
+            {
+                Type type = FindType(target.Key);
+                if (type == null)
+                {
+                    continue;
+                }
+
+                MethodInfo[] methods;
+                try
+                {
+                    methods = type.GetMethods(
+                        BindingFlags.Public
+                            | BindingFlags.NonPublic
+                            | BindingFlags.Instance
+                            | BindingFlags.Static
+                    );
+                }
+                catch
+                {
+                    continue;
+                }
+
+                foreach (MethodInfo method in methods)
+                {
+                    if (!method.IsSpecialName
+                        && !method.ContainsGenericParameters
+                        && target.Value.Contains(method.Name)
+                        && !(string.Equals(method.Name, "LoadPngBytes", StringComparison.Ordinal)
+                            && method.ReturnType != typeof(void))
+                        && seen.Add(method))
+                    {
+                        yield return method;
+                    }
+                }
+            }
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix(
+            MethodBase __originalMethod,
+            object __instance,
+            object[] __args,
+            ref DirectoryProbeInvocation __state
+        )
+        {
+            __state = CharacterCardReadProbePlugin.Instance?.BeginDirectoryTraceMethod(
+                __originalMethod,
+                __instance,
+                __args
+            ) ?? default;
+        }
+
+        [HarmonyFinalizer]
+        private static Exception Finalizer(
+            MethodBase __originalMethod,
+            DirectoryProbeInvocation __state,
+            Exception __exception
+        )
+        {
+            CharacterCardReadProbePlugin.Instance?.CompleteDirectoryTraceMethod(
+                __state,
+                null,
+                __exception
+            );
+            return __exception;
+        }
+
+        internal static Type FindType(string fullNameOrName)
+        {
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try
+                {
+                    Type exact = assembly.GetType(fullNameOrName, false);
+                    if (exact != null)
+                    {
+                        return exact;
+                    }
+                    Type byName = assembly.GetTypes().FirstOrDefault(item =>
+                        string.Equals(item.FullName, fullNameOrName, StringComparison.Ordinal)
+                        || string.Equals(item.Name, fullNameOrName, StringComparison.Ordinal));
+                    if (byName != null)
+                    {
+                        return byName;
+                    }
+                }
+                catch
+                {
+                    // Some optional assemblies cannot enumerate types before all dependencies load.
+                }
+            }
+            return null;
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class DirectoryTracePngResultPatches
+    {
+        internal static IEnumerable<MethodBase> TargetMethods()
+        {
+            Type type = DirectoryTracePatches.FindType("PngFile");
+            if (type == null)
+            {
+                yield break;
+            }
+
+            MethodInfo[] methods;
+            try
+            {
+                methods = type.GetMethods(
+                    BindingFlags.Public
+                        | BindingFlags.NonPublic
+                        | BindingFlags.Instance
+                        | BindingFlags.Static
+                );
+            }
+            catch
+            {
+                yield break;
+            }
+
+            foreach (MethodInfo method in methods)
+            {
+                if (!method.IsSpecialName
+                    && !method.ContainsGenericParameters
+                    && string.Equals(method.Name, "LoadPngBytes", StringComparison.Ordinal)
+                    && method.ReturnType != typeof(void))
+                {
+                    yield return method;
+                }
+            }
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix(
+            MethodBase __originalMethod,
+            object __instance,
+            object[] __args,
+            ref DirectoryProbeInvocation __state
+        )
+        {
+            __state = CharacterCardReadProbePlugin.Instance?.BeginDirectoryTraceMethod(
+                __originalMethod,
+                __instance,
+                __args
+            ) ?? default;
+        }
+
+        [HarmonyFinalizer]
+        private static Exception Finalizer(
+            object __result,
+            DirectoryProbeInvocation __state,
+            Exception __exception
+        )
+        {
+            CharacterCardReadProbePlugin.Instance?.CompleteDirectoryTraceMethod(
+                __state,
+                __exception == null ? __result : null,
+                __exception
+            );
+            return __exception;
+        }
+    }
+
     [HarmonyPatch]
     internal static class AssetBundleReadPatches
     {
@@ -991,6 +1876,7 @@ namespace StarManager.CharacterCardReadProbe
 
         internal void RecordSession(
             List<MethodBase> targets,
+            List<MethodBase> directoryTargets,
             List<object> plugins,
             List<object> pluginCallbackTargets
         )
@@ -998,7 +1884,7 @@ namespace StarManager.CharacterCardReadProbe
             Record(new Dictionary<string, object>
             {
                 ["recordType"] = "session_started",
-                ["schemaVersion"] = 1,
+                ["schemaVersion"] = 2,
                 ["utc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 ["probe"] = new Dictionary<string, object>
                 {
@@ -1007,6 +1893,7 @@ namespace StarManager.CharacterCardReadProbe
                     ["version"] = CharacterCardReadProbePlugin.PluginVersion,
                 },
                 ["patchedMethods"] = targets.Select(item => item.ToString()).ToList(),
+                ["directoryTraceMethods"] = directoryTargets.Select(item => item.ToString()).ToList(),
                 ["loadedBepInExPlugins"] = plugins,
                 ["pluginCallbackTargets"] = pluginCallbackTargets,
             });
@@ -1055,7 +1942,7 @@ namespace StarManager.CharacterCardReadProbe
             }
         }
 
-        internal string StatusJson(int port)
+        internal string StatusJson(int port, Dictionary<string, object> directoryTraceStatus)
         {
             int recentCount;
             string latestUtc;
@@ -1079,6 +1966,7 @@ namespace StarManager.CharacterCardReadProbe
                 ["recentRecordCount"] = recentCount,
                 ["maxRecentRecords"] = MaxRecentRecords,
                 ["lastRecordUtc"] = latestUtc,
+                ["directoryTrace"] = directoryTraceStatus,
                 ["api"] = new Dictionary<string, object>
                 {
                     ["host"] = "127.0.0.1",
@@ -1088,6 +1976,9 @@ namespace StarManager.CharacterCardReadProbe
                         "GET /api/status",
                         "GET /api/records?limit=50",
                         "GET /api/logs?recordType=method_call&limit=50",
+                        "GET /api/directory-trace",
+                        "POST /api/directory-trace/start",
+                        "POST /api/directory-trace/stop",
                         "POST /api/snapshot",
                     },
                 },
@@ -2071,6 +2962,9 @@ namespace StarManager.CharacterCardReadProbe
         private readonly int port;
         private readonly CardReadAudit audit;
         private readonly Action requestSnapshot;
+        private readonly Func<string> startDirectoryTrace;
+        private readonly Func<string> stopDirectoryTrace;
+        private readonly Func<Dictionary<string, object>> directoryTraceStatus;
         private TcpListener listener;
         private Thread listenerThread;
         private volatile bool stopping;
@@ -2079,13 +2973,19 @@ namespace StarManager.CharacterCardReadProbe
             ManualLogSource logSource,
             int listenPort,
             CardReadAudit cardReadAudit,
-            Action snapshotCallback
+            Action snapshotCallback,
+            Func<string> startTraceCallback,
+            Func<string> stopTraceCallback,
+            Func<Dictionary<string, object>> traceStatusCallback
         )
         {
             logger = logSource;
             port = listenPort;
             audit = cardReadAudit;
             requestSnapshot = snapshotCallback;
+            startDirectoryTrace = startTraceCallback;
+            stopDirectoryTrace = stopTraceCallback;
+            directoryTraceStatus = traceStatusCallback;
         }
 
         internal void Start()
@@ -2203,14 +3103,41 @@ namespace StarManager.CharacterCardReadProbe
                 return ProbeHttpResponse.Json(202, "{\"accepted\":true,\"message\":\"snapshot queued\"}");
             }
 
+            if (string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)
+                && request.Path == "/api/directory-trace/start")
+            {
+                return ProbeHttpResponse.Json(202, startDirectoryTrace == null
+                    ? "{\"accepted\":false,\"error\":\"Directory trace is unavailable.\"}"
+                    : startDirectoryTrace());
+            }
+
+            if (string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)
+                && request.Path == "/api/directory-trace/stop")
+            {
+                return ProbeHttpResponse.Json(200, stopDirectoryTrace == null
+                    ? "{\"accepted\":false,\"error\":\"Directory trace is unavailable.\"}"
+                    : stopDirectoryTrace());
+            }
+
             if (!string.Equals(request.Method, "GET", StringComparison.OrdinalIgnoreCase))
             {
-                return ProbeHttpResponse.Json(405, "{\"error\":\"Only GET and POST /api/snapshot are supported.\"}");
+                return ProbeHttpResponse.Json(405, "{\"error\":\"Only GET requests and the documented POST diagnostic endpoints are supported.\"}");
             }
 
             if (request.Path == "/api/status")
             {
-                return ProbeHttpResponse.Json(200, audit.StatusJson(port));
+                return ProbeHttpResponse.Json(200, audit.StatusJson(port, directoryTraceStatus == null
+                    ? null
+                    : directoryTraceStatus()));
+            }
+
+            if (request.Path == "/api/directory-trace")
+            {
+                return ProbeHttpResponse.Json(200, JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["trace"] = directoryTraceStatus == null ? null : directoryTraceStatus(),
+                }));
             }
 
             if (request.Path == "/api/records" || request.Path == "/api/logs")
@@ -2225,7 +3152,9 @@ namespace StarManager.CharacterCardReadProbe
                 200,
                 "{\"name\":\"Star Manager Character Card Read Probe\","
                     + "\"endpoints\":[\"/api/status\",\"/api/records?limit=50\","
-                    + "\"/api/logs?recordType=method_call&limit=50\",\"POST /api/snapshot\"]}"
+                    + "\"/api/logs?recordType=method_call&limit=50\","
+                    + "\"GET /api/directory-trace\",\"POST /api/directory-trace/start\","
+                    + "\"POST /api/directory-trace/stop\",\"POST /api/snapshot\"]}"
             );
         }
 

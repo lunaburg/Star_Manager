@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+from contextlib import closing
 import shutil
 import struct
 import tempfile
@@ -25,7 +26,12 @@ from UnityPy.files.ObjectReader import ObjectReader
 from UnityPy.streams import EndianBinaryReader
 
 from star_manager.core.runtime_paths import runtime_root
-from star_manager.services.mod_database_core import DEFAULT_DB_PATH, init_db
+from star_manager.services.mod_database_core import (
+    DEFAULT_DB_PATH,
+    MOD_INDEX_GAME_DIR,
+    get_database_metadata,
+    init_db,
+)
 from star_manager.services.mod_database_queries import (
     normalize_abdata_path,
     normalize_zip_path,
@@ -519,7 +525,7 @@ def _extract_materials(
     return specs, slots
 
 
-def _read_main_asset(item: object) -> tuple[bytes, str]:
+def _read_main_asset(item: object, indexed_game_dir: str = "") -> tuple[bytes, str]:
     reference = normalize_abdata_path(str(item["main_manifest"] or ""), str(item["main_ab"] or ""))
     if not reference.lower().endswith(".unity3d"):
         raise ValueError("该物品没有可用的 MainAB Unity3D 资源")
@@ -537,7 +543,7 @@ def _read_main_asset(item: object) -> tuple[bytes, str]:
         matched = members.get(member_name.lower())
         if matched:
             return archive.read(matched), f"{zipmod_path}:{matched}"
-    game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), str(item["relative_path"] or ""))
+    game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), str(item["relative_path"] or ""), indexed_game_dir)
     external = resolve_game_abdata_path(game_dir, reference)
     if external.is_file():
         return external.read_bytes(), str(external)
@@ -546,7 +552,7 @@ def _read_main_asset(item: object) -> tuple[bytes, str]:
 
 def prepare_item_unity3d_file(mod_item_id: int, db_path: Path = DEFAULT_DB_PATH) -> dict:
     try:
-        with sqlite3.connect(db_path.resolve()) as conn:
+        with closing(sqlite3.connect(db_path.resolve())) as conn, conn:
             conn.row_factory = sqlite3.Row
             init_db(conn)
             item = conn.execute(
@@ -555,6 +561,7 @@ def prepare_item_unity3d_file(mod_item_id: int, db_path: Path = DEFAULT_DB_PATH)
                    WHERE mod_items.id = ?""",
                 (int(mod_item_id),),
             ).fetchone()
+            indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
         if item is None:
             raise ValueError("Item not found")
 
@@ -589,7 +596,7 @@ def prepare_item_unity3d_file(mod_item_id: int, db_path: Path = DEFAULT_DB_PATH)
                     "message": "Prepared a temporary Unity3D copy",
                 }
 
-        game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), str(item["relative_path"] or ""))
+        game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), str(item["relative_path"] or ""), indexed_game_dir)
         external = resolve_game_abdata_path(game_dir, reference).resolve()
         abdata_root = (game_dir / "abdata").resolve()
         if abdata_root not in external.parents or not external.is_file():
@@ -633,6 +640,7 @@ def export_item_unity3d_file(
                    WHERE mod_items.id = ?""",
                 (int(mod_item_id),),
             ).fetchone()
+            indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
         if item is None:
             raise ValueError("物品不存在")
 
@@ -662,7 +670,9 @@ def export_item_unity3d_file(
                         shutil.copyfileobj(source, temporary_file)
                     source_label = f"{zipmod_path}:{matched}"
                 else:
-                    game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), str(item["relative_path"] or ""))
+                    game_dir = resolve_game_dir_from_zipmod(
+                        str(zipmod_path), str(item["relative_path"] or ""), indexed_game_dir
+                    )
                     external = resolve_game_abdata_path(game_dir, reference).resolve()
                     abdata_root = (game_dir / "abdata").resolve()
                     if abdata_root not in external.parents or not external.is_file():
@@ -850,9 +860,10 @@ def prepare_item_model_preview(mod_item_id: int | str, db_path: Path = DEFAULT_D
             conn.row_factory = sqlite3.Row
             init_db(conn)
             item = _load_item_for_preview(mod_item_id, conn)
+            indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
         if item is None:
             return {"ok": False, "error": "物品不存在"}
-        asset_data, source = _read_main_asset(item)
+        asset_data, source = _read_main_asset(item, indexed_game_dir)
         cache_key = hashlib.sha1(
             f"main-data-v18-png-no-optimize:{mod_item_id}:{item['modified_at']}:{item['main_ab']}:{item['main_data']}".encode("utf-8")
         ).hexdigest()

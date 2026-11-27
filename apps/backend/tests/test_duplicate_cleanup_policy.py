@@ -336,7 +336,7 @@ class DuplicateCleanupPolicyTests(unittest.TestCase):
             task = bridge.TaskState(id="test", task_type="import_external_zipmods")
             reporter = bridge.build_reporter(task)
 
-            def fake_build_database(game, db, thumbs, progress_callback=None, mode="incremental"):
+            def fake_build_database(game, db, thumbs, paths, progress_callback=None):
                 target = game / "mods" / "Imported" / "sample.zipmod"
                 self.assertTrue(target.is_file())
                 if progress_callback is not None:
@@ -344,7 +344,7 @@ class DuplicateCleanupPolicyTests(unittest.TestCase):
                         progress_callback(index / 2, f"progress-{index}")
                 return {"primary_zipmods": 1, "mod_items": 0}
 
-            with patch.object(bridge, "build_database", side_effect=fake_build_database) as build_database_mock, patch.object(
+            with patch.object(bridge, "index_imported_zipmods", side_effect=fake_build_database) as build_database_mock, patch.object(
                 bridge,
                 "_external_unity3d_index",
                 wraps=bridge._external_unity3d_index,
@@ -429,13 +429,13 @@ class DuplicateCleanupPolicyTests(unittest.TestCase):
             task = bridge.TaskState(id="test", task_type="import_external_zipmods")
             reporter = bridge.build_reporter(task)
 
-            def fake_build_database(game, db, thumbs, progress_callback=None, mode="incremental"):
+            def fake_build_database(game, db, thumbs, paths, progress_callback=None):
                 target = game / "mods" / "Imported" / "downloaded-mod.zipmod"
                 self.assertTrue(target.is_file())
                 self.assertFalse((game / "mods" / "Imported" / "downloaded-mod.zip").exists())
                 return {"primary_zipmods": 1, "mod_items": 0}
 
-            with patch.object(bridge, "build_database", side_effect=fake_build_database):
+            with patch.object(bridge, "index_imported_zipmods", side_effect=fake_build_database):
                 result = bridge._import_external_zipmods(
                     task,
                     {

@@ -3,6 +3,22 @@ const path = require("node:path");
 const { REQUIRED_PLUGIN_FILE_NAMES: requiredPluginFileNames } = require("../electron/game-plugins.cjs");
 
 const root = path.join(__dirname, "..");
+const previewRoot = path.join(root, "build/unity6-preview-builtin");
+for (const name of [
+  "build-info.json",
+  "StarManager.Unity6Preview.exe",
+  "UnityPlayer.dll",
+  "StarManager.Unity6Preview_Data/Managed/StarManager.Unity6Preview.dll",
+  "StarManager.Unity6Preview_Data/StreamingAssets/furuta-yuka.pose",
+  "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll"
+]) {
+  const input = path.join(previewRoot, name);
+  if (!fs.existsSync(input)) throw new Error(`Unity 6 preview input is missing: ${input}. Run tools/unity6-preview/build.ps1 before packaging.`);
+}
+const previewInfo = JSON.parse(fs.readFileSync(path.join(previewRoot, "build-info.json"), "utf8"));
+if (previewInfo.pipeline !== "Built-in" || previewInfo.embeddedReusable !== true) {
+  throw new Error("Packaging requires the current Built-in Unity 6 preview Player. Run tools/unity6-preview/build.ps1 before packaging.");
+}
 const remoteIndexPath = path.join(
   root,
   "backend",

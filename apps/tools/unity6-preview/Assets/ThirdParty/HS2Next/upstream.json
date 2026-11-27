@@ -1,0 +1,52 @@
+{
+  "project": "HS2Next",
+  "commit": "d6db3c0b06dbe2ef904a0714ad1f215b876a21a3",
+  "license": "CC0-1.0",
+  "files": [
+    {
+      "source": "Assets/HS2Next/Runtime/Rendering/MaterialCopies.cs",
+      "destination": "Assets/ThirdParty/HS2Next/Runtime/MaterialCopies.cs",
+      "upstreamSha256": "6e38dde0a590eef101a75d950ff00c094fd46e0d877c9b7967f27277369aa3be"
+    },
+    {
+      "source": "Assets/Compat/AssemblyCSharp/AIChara_CmpClothes.cs",
+      "destination": "Assets/Compat/HS2Next/AIChara_CmpClothes.cs",
+      "upstreamSha256": "eb3d71dcefb58b48879d78f3cbbd0475b093dcc096a912cc1aaba07cbd02cfa1"
+    },
+    {
+      "source": "Assets/Compat/AssemblyCSharp/AIChara_CmpHair.cs",
+      "destination": "Assets/Compat/HS2Next/AIChara_CmpHair.cs",
+      "upstreamSha256": "e4719f3bd92a48f82073a2ac1a7399ff0d6efe415e8dbf6891083dfb5e4c7172"
+    },
+    {
+      "source": "Assets/Compat/AssemblyCSharp/DynamicBone.cs",
+      "destination": "Assets/Compat/HS2Next/DynamicBone.cs",
+      "upstreamSha256": "076e25def4515a339faaa2398ee77b7422fbf5d3c0823b2878bb37ca9ff29057"
+    },
+    {
+      "source": "LICENSE",
+      "destination": "Assets/ThirdParty/HS2Next/LICENSE",
+      "upstreamSha256": "f4e7f373b9b996950337e8d41a4a2939c2d90b7725e9baf3d5084a22717ad328"
+    },
+    {
+      "source": "CLEANROOM.md",
+      "destination": "Assets/ThirdParty/HS2Next/CLEANROOM.md",
+      "upstreamSha256": "5b99aafdfa19dcb8c10cd8108f5c13515483604083f41a61f3769d4630ca0daf"
+    },
+    {
+      "source": "THIRD_PARTY.md",
+      "destination": "Assets/ThirdParty/HS2Next/THIRD_PARTY.md",
+      "upstreamSha256": "b66651c52d516d9126b2e7f8a8d422c8b50826233f34e9218700edee38fda4d0"
+    },
+    {
+      "source": "Assets/Compat/AssemblyCSharp/AIChara_CmpAccessory.cs",
+      "destination": "Assets/Compat/HS2Next/AIChara_CmpAccessory.cs",
+      "upstreamSha256": "76bed8944b71d8965ee8762ec6d36aafcb7a4082f1edd2e7d97b050423cbd082"
+    },
+    {
+      "source": "Assets/Compat/AssemblyCSharp/Studio_ItemComponent.cs",
+      "destination": "Assets/Compat/HS2Next/Studio_ItemComponent.cs",
+      "upstreamSha256": "00751296336c81e6a3d6ca8f4232811c67a7616a73bccb0914b8446e926471a9"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "StarManager.Unity6Preview.Editor",
+  "rootNamespace": "StarManager.Unity6Preview.Editor",
+  "references": ["StarManager.Unity6Preview"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": true
+}

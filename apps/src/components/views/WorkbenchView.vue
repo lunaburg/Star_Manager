@@ -2572,6 +2572,7 @@ async function saveMainResource() {
                 <div><span>反向重合面</span><strong>{{ sims4FbxPrompt.result.reverse_duplicate_groups_detected || 0 }}</strong></div>
                 <div><span>已安全清理</span><strong>{{ sims4FbxPrompt.result.reverse_duplicate_faces_removed || 0 }}</strong></div>
                 <div><span>歧义跳过</span><strong>{{ sims4FbxPrompt.result.reverse_duplicate_ambiguous_groups || 0 }}</strong></div>
+                <div><span>切线空间</span><strong>{{ sims4FbxPrompt.result.tangent_space_model_count || 0 }}</strong></div>
               </div>
               <code class="sims4-fbx-result-path" :title="sims4FbxPrompt.result.output_dir">{{ sims4FbxPrompt.result.output_dir }}</code>
               <div class="sims4-fbx-result-list">

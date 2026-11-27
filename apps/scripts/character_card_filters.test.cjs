@@ -42,12 +42,11 @@ function harness() {
     selectedCardDependencies: { value: [] },
     selectedCardProfileError: { value: "" },
     cardBulkMode: { value: false },
-    cardLibrary: { checked: true, validGameDir: true, hasMore: false },
+    cardLibrary: { checked: true, validGameDir: true, loading: false },
     cardTree: { value: null },
     cardListRequestId: 0,
     backendReady: { value: true },
     paths: { gameDir: "test-game" },
-    CHARACTER_CARD_PAGE_SIZE: 96,
     resetCardLibraryScrollPosition: mode => scrollResets.push(mode),
     resetCardFilterSelectionState: () => {},
     performance: { now: () => 0 },
@@ -62,7 +61,7 @@ function harness() {
   });
   vm.runInContext([
     block("const baseVisibleCards =", "const cardBrowserCountText ="),
-    block("async function selectCardFolder(", "function handleCharacterCardGridScroll("),
+    block("async function selectCardFolder(", "function rebuildCharacterCardDatabase("),
     block("async function openCardTagFilter(", "function toggleTagPromptValue("),
     block("function setCardDependencyFilter(", "function resetCardFilterSelectionState(")
     , block("function setCardGenderFilter(", "async function exportSelectedCardCoordinate(")
@@ -107,17 +106,61 @@ test("library entry and refresh fetch all rows even with an active tag", async (
   assert.equal(h.requests[1].searchParams.has("tag"), false);
 });
 
-test("directory entry restores tree and retains 96-row pagination", async () => {
+test("directory entry restores tree and fetches the complete list", async () => {
   const h = harness();
   h.state.setCardTagScope("directory");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.state.characterSideMode.value, "tree");
   assert.equal(h.requests.length, 1);
-  assert.equal(h.requests[0].searchParams.get("limit"), "96");
+  assert.equal(h.requests[0].searchParams.has("limit"), false);
+  assert.equal(h.state.cards.value.length, h.rows.length);
   h.state.characterSideMode.value = "detail";
   h.state.setCardTagScope("directory");
   assert.equal(h.state.characterSideMode.value, "detail");
   assert.equal(h.requests.length, 1);
+});
+
+test("clothes directory completes its unpaged list without scrolling", async () => {
+  const requests = [];
+  const rows = Array.from({ length: 250 }, (_, id) => ({ id }));
+  let retry;
+  const state = vm.createContext({
+    backendReady: { value: true },
+    paths: { gameDir: "test-game" },
+    clothesListRequestId: 0,
+    clothesIndexRetryTimer: 0,
+    selectedClothesFolder: { value: "" },
+    selectedClothesFolderRow: { value: null },
+    selectedClothesDetailPath: { value: "" },
+    selectedClothesDetail: { value: null },
+    clothesDetailTab: { value: "" },
+    clothesCards: { value: [] },
+    clothesLibrary: { validGameDir: true },
+    resetCardLibraryScrollPosition: () => {},
+    mapClothesCardRows: data => data,
+    encodeQuery: encodeURIComponent,
+    log: () => {},
+    window: {
+      clearTimeout: () => { retry = undefined; },
+      setTimeout: callback => { retry = callback; return 1; },
+      desktopApi: { backendRequest: async route => {
+        requests.push(new URL(route, "http://localhost"));
+        if (requests.length === 1) return { ok: true, cards: rows.slice(0, 96), indexing: true };
+        return { ok: true, cards: rows, total: rows.length, indexing: false };
+      } }
+    }
+  });
+  vm.runInContext(block("async function selectClothesFolder(", "async function loadClothesTree("), state);
+  await state.selectClothesFolder("female");
+  assert.equal(state.clothesCards.value.length, 96);
+  retry();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.clothesCards.value, rows);
+  assert.equal(state.clothesLibrary.indexing, false);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].href, requests[1].href);
+  assert.equal(requests[0].searchParams.has("limit"), false);
+  assert.equal(requests[0].searchParams.has("offset"), false);
 });
 
 test("tag changes during library loading do not discard the pending full list", async () => {
@@ -128,13 +171,6 @@ test("tag changes during library loading do not discard the pending full list", 
   assert.equal(h.requests.length, 1);
   assert.equal(h.state.cards.value.length, 3);
   assert.equal(h.visible().map(row => row.id).join(","), "b");
-});
-
-test("library scrolling never appends a redundant page", async () => {
-  const h = harness();
-  h.state.cardLibrary.hasMore = true;
-  await h.state.loadMoreCharacterCards();
-  assert.equal(h.requests.length, 0);
 });
 
 test("library gender filter uses the female/male path segment and composes with tags", () => {

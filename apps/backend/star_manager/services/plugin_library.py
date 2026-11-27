@@ -6,10 +6,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from typing import Any
 
 from star_manager.core.zipmod_utils import is_hs2_game_dir
-from star_manager.services.mod_database_core import DEFAULT_DB_PATH, init_db, utc_now
+from star_manager.services.mod_database_core import DEFAULT_DB_PATH, utc_now
 
 try:
     import dnfile
@@ -30,6 +31,66 @@ PLUGIN_DISABLED_SUFFIXES = (
     LEGACY_PLUGIN_DISABLED_SUFFIX,
     PLUGIN_DISABLED_SUFFIX,
 )
+
+# Plugin scans are read-heavy and the HTTP server handles requests on separate
+# threads.  Keep the most recent result in this process so filtering or opening
+# the plugin page again does not deserialize the same SQLite payload repeatedly.
+# The filesystem fingerprint remains the source of truth, so external changes
+# still invalidate the entry on the next request.
+_PLUGIN_CACHE_LOCK = threading.RLock()
+_PLUGIN_MEMORY_CACHE: dict[tuple[str, str], tuple[str, dict[str, Any], str]] = {}
+_PLUGIN_STATUS_CACHE: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+PLUGIN_CACHE_SCHEMA = "plugin-cache-v3"
+PLUGIN_MEMORY_CACHE_LIMIT = 8
+PLUGIN_STATUS_CACHE_LIMIT = 16
+
+
+def _remember_plugin_payload(
+    cache_key: tuple[str, str],
+    fingerprint: str,
+    payload: dict[str, Any],
+    scanned_at: str,
+) -> None:
+    with _PLUGIN_CACHE_LOCK:
+        _PLUGIN_MEMORY_CACHE[cache_key] = (fingerprint, payload, scanned_at)
+        while len(_PLUGIN_MEMORY_CACHE) > PLUGIN_MEMORY_CACHE_LIMIT:
+            _PLUGIN_MEMORY_CACHE.pop(next(iter(_PLUGIN_MEMORY_CACHE)))
+
+
+def _remember_plugin_status(game_identity: str, signature: str, items: list[dict[str, Any]]) -> None:
+    with _PLUGIN_CACHE_LOCK:
+        _PLUGIN_STATUS_CACHE[game_identity] = (signature, items)
+        while len(_PLUGIN_STATUS_CACHE) > PLUGIN_STATUS_CACHE_LIMIT:
+            _PLUGIN_STATUS_CACHE.pop(next(iter(_PLUGIN_STATUS_CACHE)))
+
+
+def _plugin_directory_signature(bepinex_root: Path) -> str:
+    """Fingerprint directory entries for the lightweight status endpoint.
+
+    Enabled/disabled state changes are file renames, which update the parent
+    directory timestamp.  Checking directory timestamps avoids stat'ing every
+    DLL on repeated startup-plugin reads; the full plugin scan still uses file
+    signatures when metadata must be validated.
+    """
+    digest = hashlib.sha256()
+    digest.update(b"plugin-status-directories-v1\0")
+    for _, folder_name in SCAN_AREAS:
+        folder = bepinex_root / folder_name
+        if not folder.is_dir():
+            continue
+        directories = [folder]
+        try:
+            directories.extend(path for path in folder.rglob("*") if path.is_dir())
+        except OSError:
+            continue
+        for path in sorted(directories, key=lambda item: str(item).casefold()):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            relative = str(path.relative_to(bepinex_root)).replace("\\", "/")
+            digest.update(f"{relative}\0{stat.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _plugin_disabled_suffix(name: str) -> str:
@@ -71,30 +132,104 @@ def _plugin_id(game_root: Path, path: Path) -> str:
     return relative.casefold()
 
 
-def _plugin_source_fingerprint(bepinex_root: Path) -> str:
-    files: list[Path] = []
-    for _, folder_name in SCAN_AREAS:
-        files.extend(_iter_plugin_files(bepinex_root / folder_name))
-    for folder, pattern in ((bepinex_root / "config", "*.cfg"), (bepinex_root / "Translation", "*.txt")):
-        if folder.is_dir():
-            files.extend(folder.rglob(pattern))
+def _collect_plugin_sources(
+    bepinex_root: Path,
+    *,
+    include_support: bool = True,
+) -> tuple[list[dict[str, Any]], list[Path]]:
+    """Collect plugin and support files once, including the stat used by a scan.
+
+    The old implementation walked the plugin folders once for the fingerprint,
+    a second time for metadata, and a third time while building the support
+    index.  Returning a small manifest lets one request reuse the same directory
+    enumeration and stat calls throughout the scan.
+    """
+    plugin_sources: list[dict[str, Any]] = []
+    for category, folder_name in SCAN_AREAS:
+        folder = bepinex_root / folder_name
+        for path in _iter_plugin_files(folder):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            plugin_sources.append({
+                "category": category,
+                "path": path,
+                "relative_path": str(path.relative_to(bepinex_root.parent)).replace("\\", "/"),
+                "size": stat.st_size,
+                "modified_ns": stat.st_mtime_ns,
+            })
+
+    support_files: list[Path] = []
+    if include_support:
+        for folder, pattern in ((bepinex_root / "config", "*.cfg"), (bepinex_root / "Translation", "*.txt")):
+            if folder.is_dir():
+                support_files.extend(path for path in folder.rglob(pattern) if path.is_file())
+    category_order = {category: index for index, (category, _) in enumerate(SCAN_AREAS)}
+    plugin_sources.sort(key=lambda item: (category_order.get(item["category"], 99), str(item["path"]).casefold()))
+    support_files.sort(key=lambda item: str(item).casefold())
+    return plugin_sources, support_files
+
+
+def _fingerprint_files(
+    bepinex_root: Path,
+    plugin_sources: list[dict[str, Any]],
+    support_files: list[Path],
+) -> tuple[str, str, str]:
+    """Return the full, support-file, and description-catalog fingerprints."""
+    catalog_json = json.dumps(PLUGIN_DESCRIPTION_DATA, ensure_ascii=False, sort_keys=True)
+    catalog_fingerprint = hashlib.sha256(catalog_json.encode("utf-8")).hexdigest()
+    support_digest = hashlib.sha256()
+    support_digest.update(PLUGIN_CACHE_SCHEMA.encode("utf-8"))
+    for path in support_files:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        relative = str(path.relative_to(bepinex_root)).replace("\\", "/")
+        support_digest.update(f"{relative}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode("utf-8"))
+    support_fingerprint = support_digest.hexdigest()
+
     digest = hashlib.sha256()
     digest.update(b"plugin-toggle-v2\0")
-    for path in sorted(files, key=lambda item: str(item).casefold()):
+    digest.update(PLUGIN_CACHE_SCHEMA.encode("utf-8"))
+    digest.update(catalog_json.encode("utf-8"))
+    for source in plugin_sources:
+        relative = str(source["path"].relative_to(bepinex_root)).replace("\\", "/")
+        digest.update(f"{relative}\0{source['size']}\0{source['modified_ns']}\n".encode("utf-8"))
+    for path in support_files:
         try:
             stat = path.stat()
         except OSError:
             continue
         relative = str(path.relative_to(bepinex_root)).replace("\\", "/")
         digest.update(f"{relative}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode("utf-8"))
-    return digest.hexdigest()
+    return digest.hexdigest(), support_fingerprint, catalog_fingerprint
+
+
+def _plugin_source_fingerprint(bepinex_root: Path) -> str:
+    """Compatibility helper used by diagnostics and older callers."""
+    plugin_sources, support_files = _collect_plugin_sources(bepinex_root)
+    return _fingerprint_files(bepinex_root, plugin_sources, support_files)[0]
 
 
 def _open_cache_database(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    init_db(conn)
+    # Plugin reads should not run the complete mod database migration pipeline.
+    # The cache table is self-contained and can be created lazily when a user
+    # opens the plugin page before the main database has been built.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bepinex_plugin_cache (
+            game_dir TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            scanned_at TEXT NOT NULL
+        )
+        """
+    )
     return conn
 
 
@@ -105,6 +240,21 @@ def _read_plugin_cache(db_path: Path, game_dir: str, fingerprint: str) -> tuple[
         if not row:
             return None
         return json.loads(str(row["payload_json"])), str(row["scanned_at"])
+    except (OSError, sqlite3.Error, json.JSONDecodeError):
+        return None
+
+
+def _read_latest_plugin_cache(db_path: Path, game_dir: str) -> tuple[dict[str, Any], str, str] | None:
+    """Read the previous payload so a changed scan can reuse stable DLL rows."""
+    try:
+        with _open_cache_database(db_path) as conn:
+            row = conn.execute(
+                "SELECT payload_json, fingerprint, scanned_at FROM bepinex_plugin_cache WHERE game_dir = ?",
+                (game_dir,),
+            ).fetchone()
+        if not row:
+            return None
+        return json.loads(str(row["payload_json"])), str(row["fingerprint"]), str(row["scanned_at"])
     except (OSError, sqlite3.Error, json.JSONDecodeError):
         return None
 
@@ -127,7 +277,12 @@ def _filter_plugin_payload(payload: dict[str, Any], search: str, category: str, 
     filtered = [item for item in plugins if (not category or category == "all" or item["category"] == category) and (not needle or needle in " ".join(str(item.get(key) or "") for key in ("name", "plugin_guid", "assembly_name", "relative_path")).lower())]
     offset = max(0, offset)
     limit = max(1, min(1000, limit))
-    return {"ok": True, "data": {**payload, "cached": cached, "scanned_at": scanned_at, "total": len(filtered), "offset": offset, "limit": limit, "items": filtered[offset : offset + limit]}}
+    visible_payload = {key: value for key, value in payload.items() if not str(key).startswith("_")}
+    visible_items = [
+        {key: value for key, value in item.items() if not str(key).startswith("_")}
+        for item in filtered[offset : offset + limit]
+    ]
+    return {"ok": True, "data": {**visible_payload, "cached": cached, "scanned_at": scanned_at, "total": len(filtered), "offset": offset, "limit": limit, "items": visible_items}}
 
 
 @dataclass
@@ -302,23 +457,27 @@ def _read_support_text(path: Path) -> str:
         return ""
 
 
-def build_support_index(bepinex_root: Path) -> list[dict[str, Any]]:
+def build_support_index(bepinex_root: Path, support_files: list[Path] | None = None) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for kind, folder, pattern in (("config", bepinex_root / "config", "*.cfg"), ("translation", bepinex_root / "Translation", "*.txt")):
-        if not folder.is_dir():
+    paths = support_files
+    if paths is None:
+        paths = []
+        for folder, pattern in ((bepinex_root / "config", "*.cfg"), (bepinex_root / "Translation", "*.txt")):
+            if folder.is_dir():
+                paths.extend(path for path in folder.rglob(pattern) if path.is_file())
+    for path in paths:
+        text = _read_support_text(path)
+        if not text:
             continue
-        for path in folder.rglob(pattern):
-            text = _read_support_text(path)
-            if not text:
-                continue
-            records.append({
-                "kind": kind,
-                "path": path,
-                "relative_path": str(path.relative_to(bepinex_root.parent)).replace("\\", "/"),
-                "stem": _normalize_identity(path.stem),
-                "text": text,
-                "normalized_text": _normalize_identity(text),
-            })
+        kind = "config" if path.suffix.casefold() == ".cfg" else "translation"
+        records.append({
+            "kind": kind,
+            "path": path,
+            "relative_path": str(path.relative_to(bepinex_root.parent)).replace("\\", "/"),
+            "stem": _normalize_identity(path.stem),
+            "text": text,
+            "normalized_text": _normalize_identity(text),
+        })
     return records
 
 
@@ -391,8 +550,21 @@ def describe_from_support_files(metadata: AssemblyMetadata, path: Path, support_
     return description, source, confidence, evidence
 
 
-def _scan_file(game_root: Path, path: Path, category: str, support_index: list[dict[str, Any]]) -> dict[str, Any]:
-    stat = path.stat()
+def _scan_file(
+    game_root: Path,
+    path: Path,
+    category: str,
+    support_index: list[dict[str, Any]],
+    *,
+    stat_result: Any | None = None,
+) -> dict[str, Any]:
+    if isinstance(stat_result, dict):
+        stat_size = int(stat_result["size"])
+        stat_modified_ns = int(stat_result["modified_ns"])
+    else:
+        stat = stat_result or path.stat()
+        stat_size = stat.st_size
+        stat_modified_ns = stat.st_mtime_ns
     logical_name = _plugin_logical_name(path)
     record: dict[str, Any] = {
         "id": _plugin_id(game_root, path),
@@ -401,8 +573,8 @@ def _scan_file(game_root: Path, path: Path, category: str, support_index: list[d
         "relative_path": str(path.relative_to(game_root)).replace("\\", "/"),
         "file_path": str(path),
         "enabled": not _plugin_is_disabled(path),
-        "size": stat.st_size,
-        "modified_ns": stat.st_mtime_ns,
+        "size": stat_size,
+        "modified_ns": stat_modified_ns,
         "metadata_status": "ok",
         "metadata_error": "",
     }
@@ -421,6 +593,7 @@ def _scan_file(game_root: Path, path: Path, category: str, support_index: list[d
             "plugin_guid": metadata.plugin_guid,
             "plugin_name": metadata.plugin_name,
             "plugin_version": metadata.plugin_version,
+            "_assembly_description": metadata.description,
             "description": description,
             "description_source": description_source,
             "description_confidence": description_confidence,
@@ -434,6 +607,73 @@ def _scan_file(game_root: Path, path: Path, category: str, support_index: list[d
             record["name"] = metadata.plugin_name
     except Exception as error:  # one malformed DLL must not abort the library scan
         record.update({"metadata_status": "error", "metadata_error": str(error), "description": DESCRIPTION_FALLBACKS.get("metadata_error", ""), "description_source": "error", "description_confidence": "none", "description_evidence": [], "dependencies": [], "processes": [], "incompatibilities": [], "assembly_references": []})
+    return record
+
+
+def _metadata_from_cached_item(item: dict[str, Any]) -> AssemblyMetadata:
+    """Rehydrate metadata fields without opening the DLL again."""
+    return AssemblyMetadata(
+        assembly_name=str(item.get("assembly_name") or ""),
+        assembly_version=str(item.get("assembly_version") or ""),
+        plugin_guid=str(item.get("plugin_guid") or ""),
+        plugin_name=str(item.get("plugin_name") or ""),
+        plugin_version=str(item.get("plugin_version") or ""),
+        description=str(item.get("_assembly_description") or ""),
+        dependencies=[dict(value) for value in (item.get("dependencies") or []) if isinstance(value, dict)],
+        processes=[str(value) for value in (item.get("processes") or [])],
+        incompatibilities=[str(value) for value in (item.get("incompatibilities") or [])],
+        assembly_references=[str(value) for value in (item.get("assembly_references") or [])],
+    )
+
+
+def _refresh_cached_description(
+    item: dict[str, Any],
+    path: Path,
+    category: str,
+    support_index: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Refresh description text after catalog/config changes using cached metadata."""
+    record = dict(item)
+    logical_path = path.with_name(_plugin_logical_name(path))
+    metadata = _metadata_from_cached_item(record)
+    description, description_source = describe_plugin(metadata, logical_path, category)
+    support_description = describe_from_support_files(metadata, logical_path, support_index)
+    description_confidence = "high" if description_source in {"assembly", "catalog"} else "low"
+    description_evidence: list[str] = []
+    if support_description and description_source not in {"assembly", "catalog"}:
+        description, description_source, description_confidence, description_evidence = support_description
+    record.update({
+        "description": description,
+        "description_source": description_source,
+        "description_confidence": description_confidence,
+        "description_evidence": description_evidence,
+    })
+    # Internal metadata is only needed when a future support/catalog refresh
+    # occurs.  It is removed from the HTTP payload below.
+    return record
+
+
+def _update_cached_file_record(
+    cached_item: dict[str, Any],
+    game_root: Path,
+    source: dict[str, Any],
+    support_index: list[dict[str, Any]],
+    *,
+    support_changed: bool,
+) -> dict[str, Any]:
+    path = source["path"]
+    record = dict(cached_item)
+    record.update({
+        "id": _plugin_id(game_root, path),
+        "category": source["category"],
+        "relative_path": source["relative_path"],
+        "file_path": str(path),
+        "enabled": not _plugin_is_disabled(path),
+        "size": source["size"],
+        "modified_ns": source["modified_ns"],
+    })
+    if support_changed:
+        record = _refresh_cached_description(record, path, source["category"], support_index)
     return record
 
 
@@ -510,6 +750,9 @@ def set_bepinex_plugin_enabled(game_dir: str, relative_path: str, enabled: bool)
     except OSError as error:
         return {"ok": False, "error": f"修改插件状态失败：{error}"}
 
+    with _PLUGIN_CACHE_LOCK:
+        _PLUGIN_STATUS_CACHE.pop(str(root).casefold(), None)
+
     return {
         "ok": True,
         "data": {
@@ -530,19 +773,80 @@ def scan_bepinex_plugins(game_dir: str, *, search: str = "", category: str = "",
         return {"ok": False, "error": "所选游戏目录中不存在 BepInEx 文件夹"}
 
     game_identity = str(root).casefold()
-    fingerprint = _plugin_source_fingerprint(bepinex_root)
+    cache_key = (str(db_path.expanduser().resolve()), game_identity)
+    plugin_sources, support_files = _collect_plugin_sources(bepinex_root)
+    fingerprint, support_fingerprint, catalog_fingerprint = _fingerprint_files(bepinex_root, plugin_sources, support_files)
+
+    previous_payload: dict[str, Any] | None = None
+    previous_fingerprint = ""
+    previous_scanned_at = ""
     if not refresh:
-        cached_result = _read_plugin_cache(db_path, game_identity, fingerprint)
-        if cached_result:
-            cached_payload, cached_at = cached_result
-            return _filter_plugin_payload(cached_payload, search, category, offset, limit, cached=True, scanned_at=cached_at)
+        with _PLUGIN_CACHE_LOCK:
+            memory_entry = _PLUGIN_MEMORY_CACHE.get(cache_key)
+        if memory_entry:
+            previous_fingerprint, previous_payload, previous_scanned_at = memory_entry
+            if previous_fingerprint == fingerprint:
+                return _filter_plugin_payload(previous_payload, search, category, offset, limit, cached=True, scanned_at=previous_scanned_at)
+        else:
+            latest = _read_latest_plugin_cache(db_path, game_identity)
+            if latest:
+                previous_payload, previous_fingerprint, previous_scanned_at = latest
+                _remember_plugin_payload(cache_key, previous_fingerprint, previous_payload, previous_scanned_at)
+                if previous_fingerprint == fingerprint:
+                    return _filter_plugin_payload(previous_payload, search, category, offset, limit, cached=True, scanned_at=previous_scanned_at)
+
+    # A changed support file only invalidates descriptions.  Metadata fields
+    # remain reusable from the old payload, avoiding another dnfile parse for
+    # every DLL when one config/translation file changes.
+    cache_schema_changed = not previous_payload or previous_payload.get("_cache_schema") != PLUGIN_CACHE_SCHEMA
+    support_changed = not previous_payload or previous_payload.get("_support_fingerprint") != support_fingerprint
+    catalog_changed = not previous_payload or previous_payload.get("_catalog_fingerprint") != catalog_fingerprint
+    previous_items = list((previous_payload or {}).get("items") or [])
+    previous_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in previous_items:
+        key = (str(item.get("id") or "").casefold(), str(item.get("category") or ""))
+        previous_by_key.setdefault(key, []).append(item)
+
+    requires_support_index = support_changed or catalog_changed or cache_schema_changed or refresh
+    if not requires_support_index:
+        for source in plugin_sources:
+            key = (_plugin_id(root, source["path"]), source["category"])
+            candidates = previous_by_key.get(key, [])
+            if not any(
+                int(candidate.get("size", -1)) == source["size"]
+                and int(candidate.get("modified_ns", -1)) == source["modified_ns"]
+                for candidate in candidates
+            ):
+                requires_support_index = True
+                break
+    support_index = build_support_index(bepinex_root, support_files) if requires_support_index else []
 
     plugins: list[dict[str, Any]] = []
-    support_index = build_support_index(bepinex_root)
-    for area_category, folder_name in SCAN_AREAS:
-        folder = bepinex_root / folder_name
-        if folder.is_dir():
-            plugins.extend(_scan_file(root, path, area_category, support_index) for path in sorted(_iter_plugin_files(folder), key=lambda item: str(item).lower()))
+    used_cached_items: set[int] = set()
+    for source in plugin_sources:
+        path = source["path"]
+        key = (_plugin_id(root, path), source["category"])
+        candidates = previous_by_key.get(key, [])
+        cached_item = next(
+            (
+                candidate for candidate in candidates
+                if id(candidate) not in used_cached_items
+                and int(candidate.get("size", -1)) == source["size"]
+                and int(candidate.get("modified_ns", -1)) == source["modified_ns"]
+            ),
+            None,
+        )
+        if cached_item is not None and not refresh and not catalog_changed and not cache_schema_changed:
+            used_cached_items.add(id(cached_item))
+            plugins.append(_update_cached_file_record(
+                cached_item,
+                root,
+                source,
+                support_index,
+                support_changed=support_changed,
+            ))
+        else:
+            plugins.append(_scan_file(root, path, source["category"], support_index, stat_result=source))
 
     # A DLL in Plugins is not necessarily a BepInEx plugin. Only assemblies with
     # a successfully parsed BepInPlugin attribute and GUID belong in this library.
@@ -567,8 +871,16 @@ def scan_bepinex_plugins(game_dir: str, *, search: str = "", category: str = "",
         "described": sum(bool(item.get("description")) and item.get("description_source") != "generic" for item in plugins),
         "with_dependencies": sum(bool(item.get("dependencies")) for item in plugins),
     }
-    payload = {"bepinex_path": str(bepinex_root), "summary": summary, "items": plugins}
+    payload = {
+        "bepinex_path": str(bepinex_root),
+        "summary": summary,
+        "items": plugins,
+        "_cache_schema": PLUGIN_CACHE_SCHEMA,
+        "_support_fingerprint": support_fingerprint,
+        "_catalog_fingerprint": catalog_fingerprint,
+    }
     scanned_at = _write_plugin_cache(db_path, game_identity, fingerprint, payload)
+    _remember_plugin_payload(cache_key, fingerprint, payload, scanned_at)
     return _filter_plugin_payload(payload, search, category, offset, limit, cached=False, scanned_at=scanned_at)
 
 
@@ -581,18 +893,25 @@ def list_bepinex_plugin_files(game_dir: str) -> dict[str, Any]:
     if not bepinex_root.is_dir():
         return {"ok": False, "error": "所选游戏目录中不存在 BepInEx 文件夹"}
 
-    by_id: dict[str, dict[str, Any]] = {}
-    for category, folder_name in SCAN_AREAS:
-        folder = bepinex_root / folder_name
-        for path in sorted(_iter_plugin_files(folder), key=lambda item: str(item).casefold()):
-            item_id = _plugin_id(root, path)
-            item = {
-                "id": item_id,
-                "category": category,
-                "relative_path": str(path.relative_to(root)).replace("\\", "/"),
-                "enabled": not _plugin_is_disabled(path),
-            }
-            previous = by_id.get(item_id)
-            if previous is None or item["enabled"]:
-                by_id[item_id] = item
-    return {"ok": True, "data": {"items": list(by_id.values())}}
+    signature = _plugin_directory_signature(bepinex_root)
+    game_identity = str(root).casefold()
+    with _PLUGIN_CACHE_LOCK:
+        cached = _PLUGIN_STATUS_CACHE.get(game_identity)
+    if cached and cached[0] == signature:
+        return {"ok": True, "data": {"items": [dict(item) for item in cached[1]]}}
+
+    sources, _ = _collect_plugin_sources(bepinex_root, include_support=False)
+    items: list[dict[str, Any]] = []
+    for source in sources:
+        path = source["path"]
+        item = {
+            "id": _plugin_id(root, path),
+            "category": source["category"],
+            "relative_path": source["relative_path"],
+            "enabled": not _plugin_is_disabled(path),
+        }
+        # Keep every physical file: active/disabled siblings must be visible
+        # to callers so that a switch cannot silently choose a conflicting copy.
+        items.append(item)
+    _remember_plugin_status(game_identity, signature, items)
+    return {"ok": True, "data": {"items": [dict(item) for item in items]}}

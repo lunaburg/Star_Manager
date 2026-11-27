@@ -1,6 +1,6 @@
 {
   "name": "star-manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Electron + Vue + Python desktop app for Star_Manager.",
   "main": "electron/main.cjs",
@@ -9,17 +9,26 @@
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && set ELECTRON_RUN_AS_NODE=&& set ELECTRON_RENDERER_URL=http://127.0.0.1:5173&& electron .\"",
     "build": "vite build",
     "test:electron": "node --test electron/*.test.cjs",
+    "test:renderer": "node --test scripts/*test.cjs",
+    "test:navigation": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_navigation.cjs",
+    "test:mod-selection": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_mod_selection.cjs",
+    "test:item-cancellation": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_item_cancellation.cjs",
+    "test:item-deletion": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_item_deletion.cjs",
+    "test:responsive": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_responsive.cjs",
     "test:wallpaper": "node --test electron/wallpaper-protocol.test.cjs",
     "test:card-plugin": "set DOTNET_CLI_HOME=%CD%\\.dotnet-home&& set DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1&& set DOTNET_CLI_TELEMETRY_OPTOUT=1&& dotnet run --project tools/star-manager-card-metadata-plugin/validation/StarManager.CardMetadata.Validation.csproj --configuration Release",
     "build:card-plugin": "npm run test:card-plugin && set DOTNET_CLI_HOME=%CD%\\.dotnet-home&& set DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1&& set DOTNET_CLI_TELEMETRY_OPTOUT=1&& dotnet build tools/star-manager-card-metadata-plugin/StarManager.CardMetadata.csproj --configuration Release",
     "build:backend": "node scripts/python.cjs pyinstaller",
     "stage:plugins": "node scripts/stage_bundled_plugins.cjs",
-    "package:win": "npm run stage:plugins && npm run build && npm run build:backend && node scripts/check_package_inputs.cjs && electron-builder --win dir --config.electronDist=node_modules/electron/dist && node scripts/clean_packaged_runtime.cjs",
+    "package:win": "npm run stage:plugins && npm run build && npm run build:backend && node scripts/check_package_inputs.cjs && electron-builder --win nsis --x64 --publish never --config.electronDist=node_modules/electron/dist",
     "preview": "vite preview --host 127.0.0.1",
     "electron": "npm run build && set ELECTRON_RUN_AS_NODE=&& electron .",
     "python:dev": "node scripts/python.cjs dev",
     "check:python": "node scripts/python.cjs check",
-    "check:package-deps": "node scripts/python.cjs check-package-deps"
+    "check:package-deps": "node scripts/python.cjs check-package-deps",
+    "package:dir": "npm run stage:plugins && npm run build && npm run build:backend && node scripts/check_package_inputs.cjs && electron-builder --win dir --x64 --publish never --config.electronDist=node_modules/electron/dist",
+    "release:verify": "node scripts/verify_release.cjs",
+    "test:updates": "set ELECTRON_RUN_AS_NODE=&& electron scripts/smoke_app_update.cjs"
   },
   "build": {
     "appId": "com.lunaburg.star-manager",
@@ -30,17 +39,13 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "build-resources/**/*",
-      "!node_modules/**/*",
+      "build-resources/app-icon.png",
+      "build-resources/*.nsh",
+      "build-resources/workbench-templates/*.py",
       "!backend/**/__pycache__/**/*",
       "!backend/**/*.pyc",
-      "package.json"
-    ],
-    "extraFiles": [
-      {
-        "from": "backend/runtime/remote",
-        "to": "runtime/remote"
-      }
+      "package.json",
+      "!electron/**/*.test.cjs"
     ],
     "electronLanguages": [
       "en-US",
@@ -48,8 +53,18 @@
     ],
     "extraResources": [
       {
-        "from": "build/backend/star_manager_backend.exe",
-        "to": "backend/star_manager_backend.exe"
+        "from": "build/unity6-preview-builtin",
+        "to": "unity-preview",
+        "filter": ["**/*", "!fixtures/**", "!smoke/**", "!D3D12/**", "!**/*_BackUpThisFolder_ButDontShipItWithYourGame/**", "!**/DoNotShip/**"]
+      },
+      {
+        "from": "tools/unity6-preview/Assets/ThirdParty/HS2Next",
+        "to": "unity-preview/ThirdParty/HS2Next",
+        "filter": ["LICENSE", "NOTICE.md", "THIRD_PARTY.md", "CLEANROOM.md", "upstream.json"]
+      },
+      {
+        "from": "build/backend/star_manager_backend",
+        "to": "backend"
       },
       {
         "from": "build-resources/workbench-templates/blender_remove_fbx_skin.py",
@@ -71,18 +86,48 @@
         "from": "tools/StarManager",
         "to": "StarManager",
         "filter": [
-          "*.dll"
+          "*.dll",
+          "!StarManager.CharacterCardReadProbe.dll"
         ]
+      },
+      {
+        "from": "backend/runtime/remote/remote_zipmod_index.sqlite",
+        "to": "runtime-seed/remote/remote_zipmod_index.sqlite"
       }
     ],
     "win": {
       "icon": "build-resources/app-icon.ico",
       "target": [
-        "dir"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
-    }
+    },
+    "afterPack": "./scripts/after_pack.cjs",
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
+      "include": "build-resources/installer.nsh"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "lunaburg",
+        "repo": "Star_Manager",
+        "releaseType": "release"
+      }
+    ]
   },
-  "dependencies": {},
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.4",
     "concurrently": "^9.1.2",

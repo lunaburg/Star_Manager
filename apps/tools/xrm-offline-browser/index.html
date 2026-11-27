@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>XRM 本地资源浏览器</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="XRM 本地资源浏览器首页">
+          <span class="brand-mark">X</span>
+          <span class="brand-copy"><strong>XRM</strong><small>LOCAL LIBRARY</small></span>
+        </a>
+        <div class="topbar-right">
+          <label class="database-picker">
+            <span>本地索引</span>
+            <select id="database-select" aria-label="选择本地索引"></select>
+          </label>
+          <span class="offline-state"><i></i>离线 · 只读</span>
+        </div>
+      </header>
+
+      <main>
+        <section class="overview" aria-labelledby="page-title">
+          <div class="overview-title">
+            <div>
+              <p class="eyebrow">XRM SERIES / LOCAL CACHE</p>
+              <h1 id="page-title">本地资源库</h1>
+              <p class="subline"><span id="game-name">正在读取索引</span><span class="dot-separator">·</span><span id="database-meta">--</span></p>
+            </div>
+            <button class="icon-text-button" id="refresh-button" type="button" title="重新读取本地索引">刷新索引</button>
+          </div>
+          <div class="metrics" aria-label="本地索引统计">
+            <div class="metric"><span>模组</span><strong id="count-mods">—</strong><small>本地记录</small></div>
+            <div class="metric"><span>物品</span><strong id="count-items">—</strong><small>关联资源</small></div>
+            <div class="metric"><span>作者</span><strong id="count-authors">—</strong><small>已署名</small></div>
+            <div class="metric"><span>已启用</span><strong id="count-enabled">—</strong><small>索引状态</small></div>
+            <div class="metric metric-warning"><span>无效记录</span><strong id="count-invalid">—</strong><small>本地状态</small></div>
+          </div>
+        </section>
+
+        <section class="library" aria-label="本地资源浏览">
+          <div class="library-head">
+            <div class="mode-switch" role="tablist" aria-label="浏览类型">
+              <button class="mode-button active" data-mode="mods" role="tab" aria-selected="true" type="button">模组 <span id="tab-mod-count">—</span></button>
+              <button class="mode-button" data-mode="items" role="tab" aria-selected="false" type="button">物品 <span id="tab-item-count">—</span></button>
+            </div>
+            <div class="record-summary" id="record-summary">读取本地记录…</div>
+          </div>
+
+          <div class="filterbar">
+            <label class="searchbox">
+              <span aria-hidden="true">⌕</span>
+              <input id="search-input" type="search" autocomplete="off" placeholder="搜索名称、文件名、作者或 GUID">
+              <kbd>Enter</kbd>
+            </label>
+            <label class="filter-control" id="author-filter-wrap">
+              <span>作者</span>
+              <select id="author-filter"><option value="">全部作者</option></select>
+            </label>
+            <label class="filter-control" id="enabled-filter-wrap">
+              <span>状态</span>
+              <select id="enabled-filter">
+                <option value="">全部状态</option>
+                <option value="1">已启用</option>
+                <option value="0">已禁用</option>
+              </select>
+            </label>
+            <label class="filter-control category-filter" id="category-filter-wrap" hidden>
+              <span>类别编号</span>
+              <input id="category-filter" inputmode="numeric" placeholder="全部">
+            </label>
+            <label class="filter-control sort-control" id="sort-filter-wrap">
+              <span>排序</span>
+              <select id="sort-filter">
+                <option value="name">名称</option>
+                <option value="file">文件名</option>
+                <option value="author">作者</option>
+                <option value="items">物品数</option>
+                <option value="size">文件大小</option>
+                <option value="folder">目录</option>
+              </select>
+            </label>
+            <button class="direction-button" id="sort-direction" type="button" aria-label="切换升序或降序" title="切换升序或降序">↑</button>
+          </div>
+
+          <div class="content-grid">
+            <section class="results-pane" aria-label="结果列表">
+              <div class="list-heading" id="list-heading"></div>
+              <div class="result-list" id="result-list" role="listbox" aria-label="本地资源结果">
+                <div class="loading-row">正在读取本地缓存…</div>
+              </div>
+              <footer class="list-footer">
+                <span id="page-label">—</span>
+                <div class="page-controls">
+                  <button id="prev-page" type="button" aria-label="上一页" title="上一页">‹</button>
+                  <button id="next-page" type="button" aria-label="下一页" title="下一页">›</button>
+                </div>
+              </footer>
+            </section>
+
+            <aside class="detail-pane" id="detail-pane" aria-label="资源详情">
+              <div class="detail-empty">
+                <span class="detail-mark">X</span>
+                <h2>选择一条本地记录</h2>
+                <p>详情从当前缓存索引读取。</p>
+              </div>
+            </aside>
+          </div>
+        </section>
+      </main>
+      <footer class="app-footer"><span id="status-message">仅访问本机缓存与预览程序</span><span>127.0.0.1 · 无远程请求</span></footer>
+    </div>
+  </body>
+</html>

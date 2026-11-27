@@ -1,35 +1,58 @@
 <script setup>
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import ModelPreview from "../ModelPreview.vue";
 import LazyThumbnail from "../LazyThumbnail.vue";
 import LoadingAnimation from "../LoadingAnimation.vue";
 import VirtualItemGrid from "../VirtualItemGrid.vue";
-import VirtualItemTable from "../VirtualItemTable.vue";
 import assemblyDisconnectedLoadingAnimation from "../../assets/assembly-disconnected-loading.json";
 
 const { ctx } = defineProps({
   ctx: { type: Object, required: true }
 });
 
+const selectedModTypes = computed(() => {
+  const labels = { uncensor: "解码模组", shader: "着色器模组", studio: "工作室模组", normal: "普通模组" };
+  const types = ctx.selectedMod?.raw?.mod_types;
+  return Array.isArray(types) ? types.map((type) => labels[type]).filter(Boolean) : [];
+});
+const selectedModHasUncensors = computed(() => ctx.selectedMod?.raw?.mod_types?.includes("uncensor"));
+const uncensorRoleLabels = { body: "身体解码", penis: "阴茎解码", balls: "睾丸解码" };
+
 const modelPreview = ref(null);
 const modelPreviewReady = ref(false);
+const isPoseModItem = computed(() => ctx.isPoseModItem(ctx.selectedItem));
 const thumbnailChoiceOpen = ref(false);
 const thumbnailChoiceBusy = ref(false);
 const thumbnailChoiceError = ref("");
+const thumbnailCaptureDisabled = computed(() => (
+  !modelPreviewReady.value || ctx.isBusy || thumbnailChoiceBusy.value || ctx.repairingThumbnailItemId != null
+));
 const expandedAssemblyGroup = ref("clothes");
 const selectedAssemblySlotKey = ref("");
+const sortMenuOpen = ref(false);
+const sortMoreOpen = ref(false);
+const sortControl = ref(null);
+const primarySortFields = computed(() => ctx.modSortFields.filter((field) => !field.more));
+const extraSortFields = computed(() => ctx.modSortFields.filter((field) => field.more));
 const modTableWrap = ref(null);
 const modTableBody = ref(null);
-const itemTable = ref(null);
 const registeredScrollTarget = ref(null);
+const itemListScrollbarWidth = ref(0);
+let itemListResizeObserver = null;
+
+function updateItemListScrollbarWidth() {
+  const target = modTableWrap.value;
+  if (ctx.activeView !== "mods" || ctx.libraryMode !== "items" || !target?.clientWidth) return;
+  itemListScrollbarWidth.value = Math.max(0, target.offsetWidth - target.clientWidth);
+}
 
 function currentScrollTarget() {
   if (ctx.libraryMode === "mods") return modTableBody.value || modTableWrap.value;
-  if (ctx.itemViewMode === "table") return itemTable.value?.getScrollElement?.() || modTableWrap.value;
   return modTableWrap.value;
 }
 
 function registerCurrentScrollTarget() {
+  if (ctx.activeView !== "mods") return;
   const target = currentScrollTarget();
   if (!target) return;
   if (registeredScrollTarget.value && registeredScrollTarget.value !== target) {
@@ -37,6 +60,12 @@ function registerCurrentScrollTarget() {
   }
   registeredScrollTarget.value = target;
   ctx.registerModTableScrollContainer(target);
+  itemListResizeObserver?.disconnect();
+  if (ctx.libraryMode === "items") {
+    updateItemListScrollbarWidth();
+    itemListResizeObserver?.observe(target);
+    if (target.firstElementChild) itemListResizeObserver?.observe(target.firstElementChild);
+  }
 }
 
 function handleModTableScroll(event) {
@@ -44,12 +73,19 @@ function handleModTableScroll(event) {
   ctx.handleModTableScroll(event);
 }
 
+function handleItemVisibleRange(range) {
+  if (ctx.activeView !== "mods" || ctx.libraryMode !== "items") return;
+  ctx.ensureItemRowsRange?.(range?.start || 0, range?.end || 0);
+}
+
 function handleOuterScroll(event) {
-  if (ctx.libraryMode === "items" && ctx.itemViewMode !== "table") handleModTableScroll(event);
+  if (ctx.libraryMode === "items") handleModTableScroll(event);
 }
 
 onMounted(() => {
+  itemListResizeObserver = new ResizeObserver(updateItemListScrollbarWidth);
   registerCurrentScrollTarget();
+  document.addEventListener("click", closeSortMenuOnOutsideClick);
 });
 
 onActivated(() => {
@@ -58,11 +94,42 @@ onActivated(() => {
   registerCurrentScrollTarget();
 });
 
+onDeactivated(() => {
+  itemListResizeObserver?.disconnect();
+  sortMenuOpen.value = false;
+  sortMoreOpen.value = false;
+  if (registeredScrollTarget.value) {
+    ctx.unregisterModTableScrollContainer(registeredScrollTarget.value);
+    registeredScrollTarget.value = null;
+  }
+});
+
 onBeforeUnmount(() => {
+  itemListResizeObserver?.disconnect();
+  document.removeEventListener("click", closeSortMenuOnOutsideClick);
   if (registeredScrollTarget.value) {
     ctx.unregisterModTableScrollContainer(registeredScrollTarget.value);
   }
 });
+
+function closeSortMenuOnOutsideClick(event) {
+  if (!sortControl.value?.contains(event.target)) {
+    sortMenuOpen.value = false;
+    sortMoreOpen.value = false;
+  }
+}
+
+function chooseSortField(value) {
+  ctx.setModSort(value);
+  sortMenuOpen.value = false;
+  sortMoreOpen.value = false;
+}
+
+function chooseSortOrder(value) {
+  ctx.setModSort(ctx.modFilters.sortBy, value);
+  sortMenuOpen.value = false;
+  sortMoreOpen.value = false;
+}
 
 watch(() => [
   ctx.modRows?.length,
@@ -77,7 +144,7 @@ watch(() => [
   ctx.scheduleModTableScrollRestore();
 });
 
-watch(() => [ctx.libraryMode, ctx.itemViewMode], async () => {
+watch(() => ctx.libraryMode, async () => {
   await nextTick();
   registerCurrentScrollTarget();
 });
@@ -158,10 +225,6 @@ function handleItemDoubleClick(row) {
   ctx.locateSourceMod(row);
 }
 
-const selectedItemIsClothing = computed(() => (
-  String(ctx.selectedItem?.kind || "").includes("\u670d\u9970")
-));
-
 function openThumbnailChoice() {
   thumbnailChoiceError.value = "";
   thumbnailChoiceOpen.value = true;
@@ -173,14 +236,16 @@ async function importThumbnailFromFile() {
 }
 
 async function importThumbnailFromPreview() {
-  if (!modelPreviewReady.value || thumbnailChoiceBusy.value) return;
+  if (thumbnailCaptureDisabled.value || !ctx.selectedItem?.id) return;
+  const item = ctx.selectedItem;
   thumbnailChoiceBusy.value = true;
   thumbnailChoiceError.value = "";
   try {
     const imageData = await modelPreview.value?.captureScreenshot?.();
     if (!imageData) throw new Error("无法取得 3D 预览画面");
-    const imported = await ctx.repairThumbnailItem(ctx.selectedItem, { imageData });
-    if (!imported) throw new Error("缩略图写入失败，请查看运行日志");
+    if (ctx.selectedItem?.id !== item.id) throw new Error("物品已切换，请重新截图");
+    const imported = await ctx.repairThumbnailItem(item, { imageData });
+    if (!imported) throw new Error("缩略图写入失败，详情见 runtime/star-manager.log");
     thumbnailChoiceOpen.value = false;
   } catch (error) {
     thumbnailChoiceError.value = error instanceof Error ? error.message : String(error);
@@ -188,6 +253,11 @@ async function importThumbnailFromPreview() {
     thumbnailChoiceBusy.value = false;
   }
 }
+
+watch(() => ctx.selectedItem?.id, () => {
+  modelPreviewReady.value = false;
+  thumbnailChoiceError.value = "";
+}, { flush: "sync" });
 
 const MOD_STATUS_TONES = {
   normal: "ok",
@@ -213,25 +283,76 @@ function modStatusTone(status) {
   <section class="view">
     <div class="mod-layout mod-management-layout">
       <section class="panel browser-panel mod-page glass-surface--compact">
-        <div
-          class="module-head mod-head glass-surface--compact"
-          :class="{ 'item-library-head': ctx.libraryMode === 'items' }"
-        >
-          <div class="mode-strip mod-tabs">
-            <button :class="{ active: ctx.libraryMode === 'mods' }" type="button" @click="ctx.setLibraryMode('mods')">模组浏览</button>
-            <button :class="{ active: ctx.libraryMode === 'items' }" type="button" @click="ctx.setLibraryMode('items')">物品浏览</button>
-          </div>
-          <button
-            v-if="ctx.libraryMode === 'items'"
-            class="assembly-mode-toggle"
-            :class="{ active: ctx.assemblyMode }"
-            type="button"
-            :aria-pressed="ctx.assemblyMode"
-            title="切换右侧为游戏角色编辑器的实际装配信息"
-            @click="ctx.setAssemblyMode(!ctx.assemblyMode)"
+        <div v-if="ctx.libraryMode === 'mods'" class="module-head mod-head mod-library-head glass-surface--compact">
+          <div
+            ref="sortControl"
+            class="mod-sort-control"
+            @keydown.esc.stop="sortMenuOpen = false; sortMoreOpen = false"
           >
-            <span>{{ ctx.assemblyMode ? '退出装配模式' : '装配模式' }}</span>
-          </button>
+            <button
+              class="mod-sort-trigger"
+              type="button"
+              :aria-expanded="sortMenuOpen"
+              aria-haspopup="menu"
+              @click.stop="sortMenuOpen = !sortMenuOpen; sortMoreOpen = false"
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                <path d="M6 3v13m0 0-3-3m3 3 3-3M14 17V4m0 0-3 3m3-3 3 3" />
+              </svg>
+              <span>排序</span>
+              <svg class="mod-sort-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4" /></svg>
+            </button>
+            <div v-if="sortMenuOpen" class="mod-sort-menu" role="menu" aria-label="排序方式" @click.stop>
+              <button
+                v-for="field in primarySortFields"
+                :key="field.value"
+                type="button"
+                class="mod-sort-menu-item"
+                role="menuitemradio"
+                :aria-checked="ctx.modFilters.sortBy === field.value"
+                @click="chooseSortField(field.value)"
+              >
+                <span class="mod-sort-check">{{ ctx.modFilters.sortBy === field.value ? '✓' : '' }}</span>
+                <span>{{ field.label }}</span>
+              </button>
+              <div class="mod-sort-more-wrap" @mouseenter="sortMoreOpen = true" @mouseleave="sortMoreOpen = false">
+                <button
+                  type="button"
+                  class="mod-sort-menu-item"
+                  role="menuitem"
+                  :aria-expanded="sortMoreOpen"
+                  @click="sortMoreOpen = true"
+                >
+                  <span class="mod-sort-check"></span>
+                  <span>更多</span>
+                  <svg class="mod-sort-submenu-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3 5 5-5 5" /></svg>
+                </button>
+                <div v-if="sortMoreOpen" class="mod-sort-menu mod-sort-submenu" role="menu" aria-label="更多排序字段">
+                  <button
+                    v-for="field in extraSortFields"
+                    :key="field.value"
+                    type="button"
+                    class="mod-sort-menu-item"
+                    role="menuitemradio"
+                    :aria-checked="ctx.modFilters.sortBy === field.value"
+                    @click="chooseSortField(field.value)"
+                  >
+                    <span class="mod-sort-check">{{ ctx.modFilters.sortBy === field.value ? '✓' : '' }}</span>
+                    <span>{{ field.label }}</span>
+                  </button>
+                </div>
+              </div>
+              <div class="mod-sort-menu-separator"></div>
+              <button type="button" class="mod-sort-menu-item" role="menuitemradio" :aria-checked="ctx.modFilters.sortOrder === 'asc'" @click="chooseSortOrder('asc')">
+                <span class="mod-sort-check">{{ ctx.modFilters.sortOrder === 'asc' ? '•' : '' }}</span>
+                <span>递增</span>
+              </button>
+              <button type="button" class="mod-sort-menu-item" role="menuitemradio" :aria-checked="ctx.modFilters.sortOrder === 'desc'" @click="chooseSortOrder('desc')">
+                <span class="mod-sort-check">{{ ctx.modFilters.sortOrder === 'desc' ? '•' : '' }}</span>
+                <span>递减</span>
+              </button>
+            </div>
+          </div>
           <div class="library-summary mod-summary">
             <span class="badge ok">{{ ctx.formatStat(ctx.modDatabase.total) }} zipmod</span>
             <span class="badge warn">{{ ctx.formatStat(ctx.stats.zipmodWarnings) }} warnings</span>
@@ -244,6 +365,7 @@ function modStatusTone(status) {
         <div
           class="toolbar library-toolbar glass-surface--compact"
           :class="{ 'item-library-toolbar': ctx.libraryMode === 'items' }"
+          :style="ctx.libraryMode === 'items' ? { '--item-list-scrollbar-width': `${itemListScrollbarWidth}px` } : null"
         >
           <template v-if="ctx.libraryMode === 'items'">
           <div class="toolbar-left filter-grid items">
@@ -281,7 +403,7 @@ function modStatusTone(status) {
                 spellcheck="false"
                 @focus="ctx.itemAuthorFilterOpen = true; ctx.loadItemFilters()"
                 @blur="ctx.closeItemAuthorFilterSoon"
-                @input="ctx.itemAuthorFilterOpen = true; ctx.scheduleItemSearch()"
+                @input="ctx.itemFilters.authorMissing = false; ctx.itemAuthorFilterOpen = true; ctx.scheduleItemSearch()"
                 @keydown.enter.prevent="ctx.applyItemFilters"
               >
               <button
@@ -296,14 +418,14 @@ function modStatusTone(status) {
               <div v-if="ctx.itemAuthorFilterOpen" class="author-option-list" role="listbox" aria-label="作者筛选选项">
                 <button
                   v-for="author in ctx.filteredItemAuthorOptions"
-                  :key="author || 'all'"
+                  :key="author.key"
                   type="button"
-                  :class="{ active: ctx.itemFilters.author === author }"
+                  :class="{ active: ctx.itemFilters.author === author.author && ctx.itemFilters.authorMissing === author.missing }"
                   role="option"
-                  :aria-selected="ctx.itemFilters.author === author"
+                  :aria-selected="ctx.itemFilters.author === author.author && ctx.itemFilters.authorMissing === author.missing"
                   @mousedown.prevent="ctx.selectItemAuthorFilter(author)"
                 >
-                  {{ author || "全部作者" }}
+                  {{ author.label }}
                 </button>
                 <div v-if="ctx.filteredItemAuthorOptions.length === 0" class="author-option-empty">没有匹配作者</div>
               </div>
@@ -361,7 +483,7 @@ function modStatusTone(status) {
                 autocomplete="off"
                 @focus="ctx.modAuthorFilterOpen = true; ctx.loadZipmodAuthors()"
                 @blur="ctx.closeModAuthorFilterSoon"
-                @input="ctx.modAuthorFilterOpen = true; ctx.scheduleModAuthorFilter()"
+                @input="ctx.modFilters.authorMissing = false; ctx.modAuthorFilterOpen = true; ctx.scheduleModAuthorFilter()"
                 @keydown.enter.prevent="ctx.applyModFilters"
               >
               <button
@@ -376,14 +498,14 @@ function modStatusTone(status) {
               <div v-if="ctx.modAuthorFilterOpen" class="author-option-list" role="listbox">
                 <button
                   v-for="author in ctx.filteredZipmodAuthorOptions"
-                  :key="author || 'all'"
+                  :key="author.key"
                   type="button"
-                  :class="{ active: ctx.modFilters.author === author }"
+                  :class="{ active: ctx.modFilters.author === author.author && ctx.modFilters.authorMissing === author.missing }"
                   role="option"
-                  :aria-selected="ctx.modFilters.author === author"
+                  :aria-selected="ctx.modFilters.author === author.author && ctx.modFilters.authorMissing === author.missing"
                   @mousedown.prevent="ctx.selectModAuthorFilter(author)"
                 >
-                  {{ author || "全部作者" }}
+                  {{ author.label }}
                 </button>
                 <div v-if="ctx.filteredZipmodAuthorOptions.length === 0" class="author-option-empty">没有匹配作者</div>
               </div>
@@ -409,6 +531,18 @@ function modStatusTone(status) {
               <option class="status-option-danger" value="unity3d_missing">　Unity3D 文件缺失</option>
               <option class="status-option-danger" value="unity3d_error">　Unity3D 资源读取异常</option>
             </select>
+            <select
+              v-model="ctx.modFilters.type"
+              class="mod-type-filter"
+              aria-label="模组类型筛选"
+              @change="ctx.applyModFilters"
+            >
+              <option value="">全部类型</option>
+              <option value="normal">普通模组</option>
+              <option value="uncensor">解码模组</option>
+              <option value="shader">着色器模组</option>
+              <option value="studio">工作室模组</option>
+            </select>
           <select
             class="dependency-usage-filter"
             aria-label="角色卡依赖筛选"
@@ -426,47 +560,19 @@ function modStatusTone(status) {
 
           <div v-if="ctx.libraryMode === 'mods' && ctx.modBulkMode" class="bulk-action-bar" aria-label="批量操作">
             <button
-              class="bulk-icon-button bulk-repack-action"
+              class="bulk-icon-button bulk-author-action"
               type="button"
-              title="批量重压缩 Unity3D"
-              aria-label="批量重压缩 Unity3D"
-              :aria-busy="ctx.bulkActionBusy === 'repack'"
+              title="批量修改作者"
+              aria-label="批量修改作者"
+              :aria-busy="ctx.bulkActionBusy === 'author'"
               :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
-              @click="ctx.openBulkRepackPrompt"
-            >
-              <svg viewBox="0 0 1024 1024" aria-hidden="true" focusable="false">
-                <path d="M819.2 853.333333h-170.666667v-68.266666h102.4a68.266667 68.266667 0 0 0 68.266667-68.266667V307.2a68.266667 68.266667 0 0 0-68.266667-68.266667h-102.4V170.666667h170.666667a68.266667 68.266667 0 0 1 68.266667 68.266666v546.133334a68.266667 68.266667 0 0 1-68.266667 68.266666zM375.466667 307.2h102.4V136.533333h68.266666v170.666667h102.4l-136.533333 136.533333zM204.8 307.2v409.6a68.266667 68.266667 0 0 0 68.266667 68.266667h102.4v68.266666H204.8a68.266667 68.266667 0 0 1-68.266667-68.266666V238.933333a68.266667 68.266667 0 0 1 68.266667-68.266666h170.666667v68.266666H273.066667a68.266667 68.266667 0 0 0-68.266667 68.266667z m136.533333 170.666667h341.333334v68.266666H341.333333v-68.266666z m170.666667 102.4l136.533333 136.533333h-102.4v170.666667h-68.266666v-170.666667h-102.4z" fill="currentColor"></path>
-              </svg>
-            </button>
-            <button
-              class="bulk-icon-button bulk-export-action"
-              type="button"
-              title="导出已选模组"
-              aria-label="导出已选模组"
-              :aria-busy="ctx.bulkActionBusy === 'export'"
-              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
-              @click="ctx.openBulkExportPrompt"
+              @click="ctx.openBulkAuthorPrompt"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M5 10.5v8.25c0 .69.56 1.25 1.25 1.25h11.5c.69 0 1.25-.56 1.25-1.25V10.5" fill="none"></path>
-                <path d="M12 3.5v10" fill="none"></path>
-                <path d="m8.25 7.25 3.75-3.75 3.75 3.75" fill="none"></path>
-                <path d="M7.5 20h9" fill="none"></path>
-              </svg>
-            </button>
-            <button
-              class="bulk-icon-button bulk-organize-action"
-              type="button"
-              title="按作者整理已选模组"
-              aria-label="按作者整理已选模组"
-              :aria-busy="ctx.bulkActionBusy === 'organize'"
-              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
-              @click="ctx.openBulkOrganizePrompt"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M3.5 6.5h6l1.75 2h9.25v10.75H3.5z" fill="none"></path>
-                <circle cx="16.5" cy="13" r="1.45" fill="none"></circle>
-                <path d="M14.3 17.35c.4-1.1 1.15-1.65 2.2-1.65s1.8.55 2.2 1.65" fill="none"></path>
+                <circle cx="8" cy="6.5" r="2.6" fill="none"></circle>
+                <path d="M3 19.25v-1.5a4.25 4.25 0 0 1 4.25-4.25h.5a4.25 4.25 0 0 1 3.15 1.35" fill="none"></path>
+                <path d="m13 16.75 6-5.5 2 1.75-6 5.5-3 .5z" fill="none"></path>
+                <path d="m17.5 12.75 2 1.75" fill="none"></path>
               </svg>
             </button>
             <button
@@ -479,9 +585,54 @@ function modStatusTone(status) {
               @click="ctx.openBulkRepairUnity3dPrompt"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M3.5 7v11a1.5 1.5 0 0 0 1.5 1.5h14a1.5 1.5 0 0 0 1.5-1.5V9.5A1.5 1.5 0 0 0 19 8h-6.5l-2-2H5A1.5 1.5 0 0 0 3.5 7Z" fill="none"></path>
-                <path d="M8 14h8" fill="none"></path>
-                <path d="m13 11 3 3-3 3" fill="none"></path>
+                <path d="M3 6a1.5 1.5 0 0 1 1.5-1.5H9l2.5 3H19.5A1.5 1.5 0 0 1 21 9v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19Z" fill="none"></path>
+                <path d="M7.5 14h9" fill="none"></path>
+                <path d="m13 10.5 3.5 3.5-3.5 3.5" fill="none"></path>
+              </svg>
+            </button>
+            <button
+              class="bulk-icon-button bulk-organize-action"
+              type="button"
+              title="按作者整理已选模组"
+              aria-label="按作者整理已选模组"
+              :aria-busy="ctx.bulkActionBusy === 'organize'"
+              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
+              @click="ctx.openBulkOrganizePrompt"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3 6a1.5 1.5 0 0 1 1.5-1.5H9l2.5 3H19.5A1.5 1.5 0 0 1 21 9v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19Z" fill="none"></path>
+                <circle cx="14.5" cy="12" r="1.75" fill="none"></circle>
+                <path d="M11.5 17.5a3 3 0 0 1 6 0" fill="none"></path>
+              </svg>
+            </button>
+            <button
+              class="bulk-icon-button bulk-export-action"
+              type="button"
+              title="导出已选模组"
+              aria-label="导出已选模组"
+              :aria-busy="ctx.bulkActionBusy === 'export'"
+              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
+              @click="ctx.openBulkExportPrompt"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M3.5 11v8a1.5 1.5 0 0 0 1.5 1.5h14a1.5 1.5 0 0 0 1.5-1.5v-8" fill="none"></path>
+                <path d="M12 3.5V14" fill="none"></path>
+                <path d="m7.5 8 4.5-4.5L16.5 8" fill="none"></path>
+              </svg>
+            </button>
+            <button
+              class="bulk-icon-button bulk-repack-action"
+              type="button"
+              title="批量重压缩 Unity3D"
+              aria-label="批量重压缩 Unity3D"
+              :aria-busy="ctx.bulkActionBusy === 'repack'"
+              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
+              @click="ctx.openBulkRepackPrompt"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M7 4H3.5v16H7M17 4h3.5v16H17" fill="none"></path>
+                <path d="M12 3.5v4.5m-3-3 3 3 3-3M12 20.5V16m-3 3 3-3 3 3" fill="none"></path>
+                <path d="M7.5 12h9" fill="none"></path>
               </svg>
             </button>
             <button
@@ -495,7 +646,7 @@ function modStatusTone(status) {
             >
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                 <path d="M10.5 11V4.5a1.5 1.5 0 0 1 3 0V11" fill="none"></path>
-                <rect x="4" y="11" width="16" height="3" rx="1" fill="none"></rect>
+                <rect x="3.5" y="11" width="17" height="3" rx="1" fill="none"></rect>
                 <path d="M6 14v5.5A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V14" fill="none"></path>
                 <path d="M9 17v4m3-4v4m3-4v4" fill="none"></path>
               </svg>
@@ -510,26 +661,10 @@ function modStatusTone(status) {
               @click="ctx.openBulkDeletePrompt"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M4 6.5h16" fill="none"></path>
-                <path d="M8.5 6.5V4.25h7V6.5" fill="none"></path>
-                <path d="m6.5 6.5.9 14h9.2l.9-14" fill="none"></path>
-                <path d="M10 10.5v6.5m4-6.5V17" fill="none"></path>
-              </svg>
-            </button>
-            <button
-              class="bulk-icon-button bulk-author-action"
-              type="button"
-              title="批量修改作者"
-              aria-label="批量修改作者"
-              :aria-busy="ctx.bulkActionBusy === 'author'"
-              :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
-              @click="ctx.openBulkAuthorPrompt"
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <circle cx="8" cy="7" r="3.5" fill="none"></circle>
-                <path d="M2.75 20.5v-1.75A4.75 4.75 0 0 1 7.5 14h1a4.75 4.75 0 0 1 3.55 1.6" fill="none"></path>
-                <path d="m13.75 18.25 5.5-5.5 2 2-5.5 5.5h-2z" fill="none"></path>
-                <path d="m18.25 13.75 2 2" fill="none"></path>
+                <path d="M3 6h18" fill="none"></path>
+                <path d="M8.5 6V3.5h7V6" fill="none"></path>
+                <path d="m5.5 6 1 13a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5l1-13" fill="none"></path>
+                <path d="M10 10v6.5m4-6.5v6.5" fill="none"></path>
               </svg>
             </button>
           </div>
@@ -538,10 +673,7 @@ function modStatusTone(status) {
         <div
           ref="modTableWrap"
           class="table-wrap"
-          :class="{
-            'mod-list-scrollbar': ctx.libraryMode === 'mods',
-            'item-list-table-mode': ctx.libraryMode === 'items' && ctx.itemViewMode === 'table'
-          }"
+          :class="{ 'mod-list-scrollbar': ctx.libraryMode === 'mods' }"
           @scroll="handleOuterScroll"
         >
           <template v-if="ctx.libraryMode === 'items'">
@@ -566,17 +698,6 @@ function modStatusTone(status) {
               <button type="button" @click="ctx.refreshModDatabaseList">重试</button>
             </div>
             <VirtualItemGrid
-              v-else-if="ctx.itemViewMode === 'compact'"
-              :rows="ctx.itemRows"
-              :selected-id="ctx.selectedItem?.id"
-              :badge-class="ctx.badgeClass"
-              :is-map-scene-item="ctx.isMapSceneItem"
-              @item-click="handleItemClick"
-              @item-dblclick="handleItemDoubleClick"
-              @item-contextmenu="(row, event) => ctx.openItemContextMenu(row, event)"
-            />
-            <VirtualItemTable
-              ref="itemTable"
               v-else
               :rows="ctx.itemRows"
               :selected-id="ctx.selectedItem?.id"
@@ -585,14 +706,8 @@ function modStatusTone(status) {
               @item-click="handleItemClick"
               @item-dblclick="handleItemDoubleClick"
               @item-contextmenu="(row, event) => ctx.openItemContextMenu(row, event)"
-              @scroll="handleModTableScroll"
-            >
-              <div v-if="ctx.itemDatabase.exists" class="table-load-more">
-                <span v-if="ctx.itemDatabase.loadingMore">继续加载中...</span>
-                <span v-else-if="ctx.itemDatabase.hasMore">已加载 {{ ctx.itemRows.length.toLocaleString() }} / {{ ctx.itemDatabase.total.toLocaleString() }}</span>
-                <span v-else>已加载全部 {{ ctx.itemRows.length.toLocaleString() }} 个对象</span>
-              </div>
-            </VirtualItemTable>
+              @visible-range="handleItemVisibleRange"
+            />
           </template>
 
           <div v-else-if="ctx.modDatabase.loading && ctx.modRows.length === 0" class="table-state">
@@ -649,7 +764,8 @@ function modStatusTone(status) {
                     v-for="row in ctx.modRows"
                     :key="row.id"
                     :class="{ 'selected-row': ctx.selectedMod?.id === row.id, 'bulk-selected-row': ctx.selectedModIds.has(Number(row.id)) }"
-                    @click="ctx.handleModRowClick(row)"
+                    @mousedown.shift.prevent
+                    @click="ctx.handleModRowClick(row, $event)"
                     @contextmenu.prevent="ctx.openModContextMenu(row, $event)"
                   >
                     <td v-if="ctx.modBulkMode" class="select-column">
@@ -657,16 +773,27 @@ function modStatusTone(status) {
                         type="checkbox"
                         :checked="ctx.selectedModIds.has(Number(row.id))"
                         :aria-label="`选择 ${row.name}`"
-                        @click.stop
-                        @change="ctx.toggleModSelection(row)"
+                        @click.stop="ctx.toggleModSelection(row, $event)"
                       >
                     </td>
                     <td class="mod-status-column"><span class="badge" :class="ctx.badgeClass(row.status)">{{ row.status }}</span></td>
-                    <td class="mod-name-column"><span class="text-ellipsis">{{ row.name }}</span></td>
+                    <td class="mod-name-column">
+                      <span class="mod-name-content">
+                        <span class="mod-visibility-icon" :title="row.raw?.visibility === 'private' ? '私有模组' : ''" aria-hidden="true">
+                          <svg v-if="row.raw?.visibility === 'private'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                            <rect width="18" height="11" x="3" y="11" rx="2" />
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                            <circle cx="12" cy="16.5" r="1" />
+                            <path d="M12 17.5V19" />
+                          </svg>
+                        </span>
+                        <span class="text-ellipsis" :title="row.name">{{ row.name }}</span>
+                      </span>
+                    </td>
                     <td class="mod-author-column">{{ row.author }}</td>
                     <td class="mod-version-column">{{ row.version }}</td>
                     <td class="mod-item-count-column">{{ row.itemCount }}</td>
-                    <td class="mod-guid-column"><span class="text-ellipsis mono">{{ row.guid }}</span></td>
+                    <td class="mod-guid-column"><span class="text-ellipsis mono" :title="row.guid">{{ row.guid }}</span></td>
                   </tr>
                 </tbody>
               </table>
@@ -682,7 +809,7 @@ function modStatusTone(status) {
 
       <aside class="panel side-panel mod-detail-panel">
         <div class="panel-head mod-detail-head">
-          <h2>{{ ctx.libraryMode === 'items' && ctx.assemblyMode ? '当前角色装配' : '详细信息' }}</h2>
+          <h2>{{ ctx.libraryMode === 'items' && ctx.assemblyMode ? '角色装配' : '详细信息' }}</h2>
           <span
             v-if="ctx.libraryMode === 'items' && ctx.assemblyMode && ctx.assemblyTargetSlot.active"
             class="assembly-selected-slot"
@@ -690,11 +817,18 @@ function modStatusTone(status) {
           >
             {{ ctx.assemblyTargetSlot.label }}
           </span>
-          <span v-if="ctx.libraryMode === 'items' && ctx.assemblyMode" class="badge ok">实时同步</span>
-          <span v-else-if="ctx.libraryMode === 'items' && ctx.selectedItem" class="badge" :class="ctx.badgeClass(ctx.selectedItem.status)">{{ ctx.selectedItem.status }}</span>
-          <span v-else-if="ctx.libraryMode === 'mods' && ctx.selectedMod" class="badge" :class="ctx.badgeClass(ctx.selectedMod.status)">{{ ctx.selectedMod.status }}</span>
+          <span v-if="ctx.libraryMode === 'mods' && ctx.selectedMod" class="badge mod-detail-status" :class="ctx.badgeClass(ctx.selectedMod.status)">{{ ctx.selectedMod.status }}</span>
+          <button
+            v-if="ctx.libraryMode === 'items'"
+            class="assembly-mode-toggle detail-assembly-toggle"
+            :class="{ active: ctx.assemblyMode }"
+            type="button"
+            :aria-pressed="ctx.assemblyMode"
+            title="切换右侧为游戏角色编辑器的实际装配信息"
+            @click="ctx.setAssemblyMode(!ctx.assemblyMode)"
+          >装配</button>
         </div>
-        <div class="drawer-body mod-detail-body">
+        <div class="drawer-body mod-detail-body" :class="{ 'has-item-detail': ctx.libraryMode === 'items' && !ctx.assemblyMode && ctx.selectedItem }">
           <div v-if="ctx.libraryMode === 'items' && ctx.assemblyMode" class="assembly-detail-view" :class="{ 'is-disconnected': !ctx.currentGameState.available }">
             <template v-if="ctx.currentGameState.available">
               <div class="assembly-groups">
@@ -799,140 +933,140 @@ function modStatusTone(status) {
               <span>{{ ctx.itemGameNotice.message }}</span>
               <button type="button" aria-label="关闭换装提示" @click="ctx.itemGameNotice.message = ''">×</button>
             </div>
-            <div v-if="!ctx.selectedItem.isBuiltin" class="tabs mod-detail-tabs item-detail-tabs" aria-label="物品详情视图">
-              <button :class="{ active: ctx.itemTab === '详情' }" type="button" @click="ctx.itemTab = '详情'">详情</button>
-              <button :class="{ active: ctx.itemTab === '工具' }" type="button" @click="ctx.itemTab = '工具'">工具</button>
-            </div>
-            <div v-if="ctx.selectedItem.isBuiltin" class="drawer-tab-panel active">
-              <div v-if="ctx.isMapSceneItem(ctx.selectedItem)" class="drawer-section mod-detail-section builtin-item-detail">
-                <span class="drawer-section-title">原版地图场景</span>
-                <div class="kv mod-kv"><span>地图编号</span><strong>{{ ctx.selectedItem.raw.map_no || ctx.selectedItem.raw.item_id || '-' }}</strong></div>
-                <div class="kv mod-kv"><span>H 点位</span><strong>{{ ctx.selectedItem.raw.h_point_count || 0 }} 个</strong></div>
-                <div class="kv mod-kv"><span>HPointList</span><strong>{{ ctx.selectedItem.raw.h_point_list_status || '未知' }}</strong></div>
-                <div class="kv mod-kv"><span>场景资源</span><strong class="mono" :title="ctx.selectedItem.raw.main_ab || '-'">{{ ctx.itemUnity3dFileName(ctx.selectedItem) }}</strong></div>
-                <div class="kv mod-kv"><span>地图索引</span><strong class="mono" :title="ctx.selectedItem.raw.mapinfo_source || '-'">{{ ctx.selectedItem.raw.mapinfo_source || '-' }}</strong></div>
-                <div class="kv mod-kv"><span>户外地图</span><strong>{{ Number(ctx.selectedItem.raw.is_outdoors) ? '是' : '否' }}</strong></div>
-                <ModelPreview
-                  ref="modelPreview"
-                  :item-id="ctx.selectedItem.id"
-                  @ready-change="modelPreviewReady = $event"
-                />
-              </div>
-              <div v-else class="drawer-section mod-detail-section builtin-item-detail">
-                <span class="drawer-section-title">游戏本体物品</span>
-                <div class="kv mod-kv"><span>来源</span><strong>游戏本体</strong></div>
-                <div class="kv mod-kv"><span>物品 ID</span><strong>{{ ctx.selectedItem.raw.item_id || ctx.selectedItem.dbId || '-' }}</strong></div>
-                <div class="kv mod-kv"><span>分类</span><strong>{{ ctx.selectedItem.kind }}</strong></div>
-                <div class="kv mod-kv"><span>原版列表</span><strong class="mono" :title="ctx.selectedItem.raw.source_path || '-'">{{ ctx.selectedItem.raw.source_path || '-' }}</strong></div>
-                <div class="kv mod-kv"><span>模型资源</span><strong class="mono" :title="ctx.selectedItem.raw.main_ab || '-'">{{ ctx.itemUnity3dFileName(ctx.selectedItem) }}</strong></div>
-                <div class="kv mod-kv"><span>资源状态</span><strong>{{ ctx.selectedItem.raw.resource_status || '未知' }}</strong></div>
-              </div>
-            </div>
-            <div v-else-if="ctx.itemTab === '详情'" class="drawer-tab-panel active">
-              <div class="drawer-section mod-detail-section">
-                <span class="drawer-section-title">来源模组</span>
-                <div class="kv mod-kv"><span>模组名称</span><button type="button" class="source-mod-link" :title="`定位来源模组：${ctx.selectedItem.sourceMod}`" :aria-label="`定位来源模组：${ctx.selectedItem.sourceMod}`" @click="ctx.locateSourceMod()"><span>{{ ctx.selectedItem.sourceMod }}</span><span class="source-mod-link-icon" aria-hidden="true">↗</span></button></div>
-                <div class="kv mod-kv"><span>包标识</span><strong>{{ ctx.selectedItem.raw.zipmod_guid || "-" }}</strong></div>
-                <div class="kv mod-kv"><span>{{ ctx.isMapSceneItem(ctx.selectedItem) ? '地图编号' : '物品 ID' }}</span><strong>{{ ctx.selectedItem.raw.item_id || ctx.selectedItem.id }}</strong></div>
-                <div class="kv mod-kv"><span>{{ ctx.isMapSceneItem(ctx.selectedItem) ? '地图注册表' : '分类表' }}</span><strong>{{ ctx.selectedItem.raw.csv_path || ctx.selectedItem.kind }}</strong></div>
-                <template v-if="ctx.isStudioItem(ctx.selectedItem)">
-                  <div class="kv mod-kv"><span>Group</span><strong>{{ ctx.selectedItem.raw.studio_group_name || '-' }} <small class="mono">{{ ctx.selectedItem.raw.studio_group_id || '' }}</small></strong></div>
-                  <div class="kv mod-kv"><span>Category</span><strong>{{ ctx.selectedItem.raw.studio_category_name || '-' }} <small class="mono">{{ ctx.selectedItem.raw.studio_category_id || '' }}</small></strong></div>
-                </template>
-                <div class="kv mod-kv"><span>{{ ctx.isMapSceneItem(ctx.selectedItem) ? '场景资源' : '依赖 Unity3D' }}</span><button type="button" class="unity3d-export-link mono" :disabled="ctx.exportingUnity3dItemId === ctx.selectedItem.id || !ctx.selectedItem.raw?.main_ab" :title="`点击复制导出 Unity3D：${ctx.itemUnity3dFileName(ctx.selectedItem)}`" :aria-label="`点击复制导出 Unity3D：${ctx.itemUnity3dFileName(ctx.selectedItem)}`" @click="ctx.exportItemUnity3d(ctx.selectedItem)"><span>{{ ctx.exportingUnity3dItemId === ctx.selectedItem.id ? '导出中...' : ctx.itemUnity3dFileName(ctx.selectedItem) }}</span><span class="unity3d-export-icon" aria-hidden="true">⇩</span></button></div>
-              </div>
-            </div>
-            <div v-else class="drawer-tab-panel active">
-              <div v-if="ctx.workbenchTemplateSelection?.active" class="drawer-section mod-detail-section workbench-template-selection">
-                <div class="item-tools-heading">
-                  <div>
-                    <span class="drawer-section-title">临时工具</span>
-                    <small>选择完成或取消后自动消失</small>
-                  </div>
-                  <span class="item-tools-count">一次性</span>
-                </div>
-                <div class="item-tool-card workbench-template-tool-card">
-                  <span class="item-tool-icon" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" focusable="false">
-                      <path d="m4 8 8-4 8 4-8 4-8-4Z"></path>
-                      <path d="m4 8 .1 8 7.9 4 7.9-4L20 8M12 12v8"></path>
-                      <path d="M16 15h5M18.5 12.5v5"></path>
-                    </svg>
-                  </span>
-                  <div class="item-tool-copy">
-                    <strong>作为模板</strong>
-                  </div>
-                  <button
-                    type="button"
-                    :disabled="ctx.workbenchTemplateSelection.busy || !ctx.selectedItem.raw?.main_ab || ctx.selectedItem.status === 'error' || ctx.isMapSceneItem(ctx.selectedItem)"
-                    @click="ctx.selectWorkbenchTemplateFromItem(ctx.selectedItem)"
-                  >
-                    {{ ctx.workbenchTemplateSelection.busy ? "读取中..." : "选择" }}
-                  </button>
-                  <button type="button" :disabled="ctx.workbenchTemplateSelection.busy" @click="ctx.cancelWorkbenchTemplateSelection">取消</button>
-                </div>
-                <div v-if="ctx.workbenchTemplateSelection.error" class="setup-error" role="alert">
-                  <span>!</span>{{ ctx.workbenchTemplateSelection.error }}
-                </div>
-              </div>
-              <div v-if="ctx.isMapSceneItem(ctx.selectedItem)" class="drawer-section mod-detail-section">
-                <span class="drawer-section-title">地图场景</span>
-                <ModelPreview
-                  ref="modelPreview"
-                  :item-id="ctx.selectedItem.id"
-                  @ready-change="modelPreviewReady = $event"
-                />
-              </div>
-              <template v-else>
+            <div class="drawer-tab-panel active">
               <ModelPreview
                 v-if="ctx.itemSupportsModelPreview(ctx.selectedItem)"
                 ref="modelPreview"
                 :item-id="ctx.selectedItem.id"
-                :auto-load="selectedItemIsClothing"
+                auto-load
                 @ready-change="modelPreviewReady = $event"
-              />
-              <div class="drawer-section mod-detail-section item-tools-section">
-                <div class="item-tools-heading">
-                  <div>
-                    <span class="drawer-section-title">物品工具</span>
-                  </div>
-                  <span class="item-tools-count">3 项</span>
-                </div>
-                <div class="item-tools-list">
-                  <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
-                    <div class="item-tool-copy">
-                      <strong>使用 SB3Utility 打开</strong>
-                    </div>
-                    <button type="button" :disabled="ctx.openingUnity3dItemId === ctx.selectedItem.id" @click="ctx.openItemUnity3d(ctx.selectedItem)">{{ ctx.openingUnity3dItemId === ctx.selectedItem.id ? "打开中..." : "打开" }}</button>
-                  </div>
-                  <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
-                    <div class="item-tool-copy">
-                      <strong>重建缩略图</strong>
-                    </div>
-                    <span class="item-tool-status" :class="{ ready: ctx.selectedItem.raw.thumbnail_status === 'ready' }">{{ ctx.selectedItem.raw.thumbnail_status || "未知" }}</span>
-                    <button type="button" :disabled="ctx.repairingThumbnailItemId === ctx.selectedItem.id" @click="openThumbnailChoice">{{ ctx.repairingThumbnailItemId === ctx.selectedItem.id ? "导入中..." : "重建" }}</button>
-                  </div>
-                  <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
-                    <div class="item-tool-copy">
-                      <strong>批量缩略图工具</strong>
-                    </div>
-                    <button type="button" :disabled="Boolean(ctx.bulkActionBusy)" @click="ctx.openThumbnailToolsPrompt">打开</button>
-                  </div>
-                </div>
-                <div class="item-danger-zone">
-                  <div class="item-tool-copy">
-                    <strong>删除物品</strong>
-                    <small :title="ctx.selectedItem.name">{{ ctx.selectedItem.name }}</small>
-                  </div>
-                  <button type="button" :disabled="ctx.deletingItemId === ctx.selectedItem.id" @click="ctx.deleteModItemRow(ctx.selectedItem)">{{ ctx.deletingItemId === ctx.selectedItem.id ? "删除中..." : "删除" }}</button>
-                </div>
+              >
+                <template v-if="!ctx.selectedItem.isBuiltin && !ctx.isMapSceneItem(ctx.selectedItem) && !isPoseModItem" #viewport-actions>
+                  <button
+                    class="model-preview-thumbnail-button"
+                    type="button"
+                    :disabled="thumbnailCaptureDisabled"
+                    :aria-busy="thumbnailChoiceBusy"
+                    aria-label="重建缩略图"
+                    :title="thumbnailChoiceBusy ? '重建中…' : '重建缩略图'"
+                    @pointerdown.stop
+                    @click.stop="importThumbnailFromPreview"
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <path d="M14.2 4a2 2 0 0 1 1.6.8L17 6h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3l1.2-1.2a2 2 0 0 1 1.6-.8z" />
+                      <circle cx="12" cy="13" r="3" />
+                    </svg>
+                  </button>
+                  <div v-if="thumbnailChoiceError && !thumbnailChoiceOpen" class="model-preview-thumbnail-error" role="alert">{{ thumbnailChoiceError }}</div>
+                </template>
+              </ModelPreview>
+              <div v-if="ctx.selectedItem.isBuiltin" class="drawer-section mod-detail-section builtin-item-detail">
+                <template v-if="ctx.isMapSceneItem(ctx.selectedItem)">
+                  <span class="drawer-section-title">原版地图场景</span>
+                  <div class="kv mod-kv"><span>地图编号</span><strong>{{ ctx.selectedItem.raw.map_no || ctx.selectedItem.raw.item_id || '-' }}</strong></div>
+                  <div class="kv mod-kv"><span>H 点位</span><strong>{{ ctx.selectedItem.raw.h_point_count || 0 }} 个</strong></div>
+                  <div class="kv mod-kv"><span>HPointList</span><strong>{{ ctx.selectedItem.raw.h_point_list_status || '未知' }}</strong></div>
+                  <div class="kv mod-kv"><span>场景资源</span><strong class="mono" :title="ctx.selectedItem.raw.main_ab || '-'">{{ ctx.itemUnity3dFileName(ctx.selectedItem) }}</strong></div>
+                  <div class="kv mod-kv"><span>地图索引</span><strong class="mono" :title="ctx.selectedItem.raw.mapinfo_source || '-'">{{ ctx.selectedItem.raw.mapinfo_source || '-' }}</strong></div>
+                  <div class="kv mod-kv"><span>户外地图</span><strong>{{ Number(ctx.selectedItem.raw.is_outdoors) ? '是' : '否' }}</strong></div>
+                </template>
+                <template v-else>
+                  <span class="drawer-section-title">游戏本体物品</span>
+                  <div class="kv mod-kv"><span>分类</span><strong>{{ ctx.selectedItem.kind }}</strong></div>
+                  <div class="kv mod-kv"><span>模型资源</span><strong class="mono" :title="ctx.selectedItem.raw.main_ab || '-'">{{ ctx.itemUnity3dFileName(ctx.selectedItem) }}</strong></div>
+                  <div class="kv mod-kv"><span>资源状态</span><strong>{{ ctx.selectedItem.raw.resource_status || '未知' }}</strong></div>
+                </template>
               </div>
+              <template v-else>
+                <div v-if="ctx.workbenchTemplateSelection?.active" class="drawer-section mod-detail-section workbench-template-selection">
+                  <div class="item-tools-heading">
+                    <div>
+                      <span class="drawer-section-title">临时工具</span>
+                      <small>选择完成或取消后自动消失</small>
+                    </div>
+                    <span class="item-tools-count">一次性</span>
+                  </div>
+                  <div class="item-tool-card workbench-template-tool-card">
+                    <span class="item-tool-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" focusable="false">
+                        <path d="m4 8 8-4 8 4-8 4-8-4Z"></path>
+                        <path d="m4 8 .1 8 7.9 4 7.9-4L20 8M12 12v8"></path>
+                        <path d="M16 15h5M18.5 12.5v5"></path>
+                      </svg>
+                    </span>
+                    <div class="item-tool-copy">
+                      <strong>作为模板</strong>
+                    </div>
+                    <button
+                      type="button"
+                      :disabled="ctx.workbenchTemplateSelection.busy || !ctx.selectedItem.raw?.main_ab || ctx.selectedItem.status === 'error' || ctx.isMapSceneItem(ctx.selectedItem)"
+                      @click="ctx.selectWorkbenchTemplateFromItem(ctx.selectedItem)"
+                    >
+                      {{ ctx.workbenchTemplateSelection.busy ? "读取中..." : "选择" }}
+                    </button>
+                    <button type="button" :disabled="ctx.workbenchTemplateSelection.busy" @click="ctx.cancelWorkbenchTemplateSelection">取消</button>
+                  </div>
+                  <div v-if="ctx.workbenchTemplateSelection.error" class="setup-error" role="alert">
+                    <span>!</span>{{ ctx.workbenchTemplateSelection.error }}
+                  </div>
+                </div>
+                <div class="drawer-section mod-detail-section">
+                  <span class="drawer-section-title">来源模组</span>
+                  <div class="kv mod-kv"><span>模组名称</span><button type="button" class="source-mod-link" :title="`定位来源模组：${ctx.selectedItem.sourceMod}`" :aria-label="`定位来源模组：${ctx.selectedItem.sourceMod}`" @click="ctx.locateSourceMod()"><span>{{ ctx.selectedItem.sourceMod }}</span><span class="source-mod-link-icon" aria-hidden="true">↗</span></button></div>
+                  <div class="kv mod-kv"><span>包标识</span><strong>{{ ctx.selectedItem.raw.zipmod_guid || "-" }}</strong></div>
+                  <template v-if="ctx.isStudioItem(ctx.selectedItem)">
+                    <div class="kv mod-kv"><span>Group</span><strong>{{ ctx.selectedItem.raw.studio_group_name || '-' }} <small class="mono">{{ ctx.selectedItem.raw.studio_group_id || '' }}</small></strong></div>
+                    <div class="kv mod-kv"><span>Category</span><strong>{{ ctx.selectedItem.raw.studio_category_name || '-' }} <small class="mono">{{ ctx.selectedItem.raw.studio_category_id || '' }}</small></strong></div>
+                  </template>
+                  <div class="kv mod-kv"><span>{{ ctx.isMapSceneItem(ctx.selectedItem) ? '场景资源' : '依赖 Unity3D' }}</span><button type="button" class="unity3d-export-link mono" :disabled="ctx.exportingUnity3dItemId === ctx.selectedItem.id || !ctx.selectedItem.raw?.main_ab" :title="`点击复制导出 Unity3D：${ctx.itemUnity3dFileName(ctx.selectedItem)}`" :aria-label="`点击复制导出 Unity3D：${ctx.itemUnity3dFileName(ctx.selectedItem)}`" @click="ctx.exportItemUnity3d(ctx.selectedItem)"><span>{{ ctx.exportingUnity3dItemId === ctx.selectedItem.id ? '导出中...' : ctx.itemUnity3dFileName(ctx.selectedItem) }}</span><span class="unity3d-export-icon" aria-hidden="true">⇩</span></button></div>
+                </div>
+                <div v-if="!ctx.isMapSceneItem(ctx.selectedItem)" class="drawer-section mod-detail-section item-tools-section">
+                  <template v-if="!isPoseModItem">
+                    <div class="item-tools-heading">
+                      <div>
+                        <span class="drawer-section-title">物品工具</span>
+                      </div>
+                    </div>
+                    <div class="item-tools-list">
+                      <div v-if="ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
+                        <div class="item-tool-copy"><strong>重建缩略图</strong></div>
+                        <button type="button" :disabled="thumbnailCaptureDisabled" :title="modelPreviewReady ? '使用当前 3D 预览截图' : '请先加载上方 3D 模型'" @click="importThumbnailFromPreview">{{ thumbnailChoiceBusy ? "重建中…" : "重建" }}</button>
+                      </div>
+                      <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
+                        <div class="item-tool-copy">
+                          <strong>使用 SB3Utility 打开</strong>
+                        </div>
+                        <button type="button" :disabled="ctx.openingUnity3dItemId === ctx.selectedItem.id" @click="ctx.openItemUnity3d(ctx.selectedItem)">{{ ctx.openingUnity3dItemId === ctx.selectedItem.id ? "打开中..." : "打开" }}</button>
+                      </div>
+                      <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
+                        <div class="item-tool-copy">
+                          <strong>重建缩略图</strong>
+                        </div>
+                        <span class="item-tool-status" :class="{ ready: ctx.selectedItem.raw.thumbnail_status === 'ready' }">{{ ctx.selectedItem.raw.thumbnail_status || "未知" }}</span>
+                        <button type="button" :disabled="ctx.repairingThumbnailItemId === ctx.selectedItem.id" @click="openThumbnailChoice">{{ ctx.repairingThumbnailItemId === ctx.selectedItem.id ? "导入中..." : "重建" }}</button>
+                      </div>
+                      <div v-if="!ctx.isStudioItem(ctx.selectedItem)" class="item-tool-card">
+                        <div class="item-tool-copy">
+                          <strong>批量缩略图工具</strong>
+                        </div>
+                        <button type="button" :disabled="Boolean(ctx.bulkActionBusy)" @click="ctx.openThumbnailToolsPrompt">打开</button>
+                      </div>
+                    </div>
+                  </template>
+                  <div class="item-danger-zone">
+                    <div class="item-tool-copy">
+                      <strong>删除物品</strong>
+                      <small :title="ctx.selectedItem.name">{{ ctx.selectedItem.name }}</small>
+                    </div>
+                    <button type="button" :disabled="ctx.deletingItemId === ctx.selectedItem.id" @click="ctx.deleteModItemRow(ctx.selectedItem)">{{ ctx.deletingItemId === ctx.selectedItem.id ? "删除中..." : "删除" }}</button>
+                  </div>
+                </div>
               </template>
             </div>
           </template>
 
           <template v-else>
-            <div class="drawer-hero mod-detail-hero">
+            <div class="drawer-hero mod-detail-hero mod-metadata-hero">
               <h3>{{ ctx.selectedMod.name }}</h3>
               <div class="library-summary">
                 <span class="badge">{{ ctx.selectedMod.author }}</span>
@@ -942,8 +1076,8 @@ function modStatusTone(status) {
               </div>
             </div>
             <div class="tabs mod-detail-tabs" aria-label="模组详情视图">
-              <button :class="{ active: ctx.modTab === '详情' }" type="button" @click="ctx.setModTab('详情')">详情</button>
               <button :class="{ active: ctx.modTab === '物品' }" type="button" @click="ctx.setModTab('物品')">关联</button>
+              <button :class="{ active: ctx.modTab === '详情' }" type="button" @click="ctx.setModTab('详情')">详情</button>
               <button :class="{ active: ctx.modTab === '诊断' }" type="button" @click="ctx.setModTab('诊断')">诊断</button>
             </div>
             <div v-if="ctx.modTab === '详情'" class="drawer-tab-panel active">
@@ -951,6 +1085,8 @@ function modStatusTone(status) {
                 <span class="drawer-section-title">基础信息</span>
                 <div class="kv mod-kv"><span>数据库 ID</span><strong>{{ ctx.selectedMod.id }}</strong></div>
                 <div class="kv mod-kv"><span>包标识</span><strong>{{ ctx.selectedMod.guid }}</strong></div>
+                <div class="kv mod-kv"><span>模组类型</span><strong>{{ selectedModTypes.join('、') || '-' }}</strong></div>
+                <div class="kv mod-kv"><span>公开性</span><strong>{{ ctx.selectedMod.raw.visibility === 'public' ? '公开' : ctx.selectedMod.raw.visibility === 'private' ? '私有' : '未比对' }}</strong></div>
                 <div class="kv mod-kv"><span>模组大小</span><strong>{{ ctx.formatBytes(ctx.selectedMod.raw.file_size) }}</strong></div>
                 <div class="kv mod-kv"><span>最近扫描</span><strong>{{ ctx.selectedMod.raw.last_scanned_at || "-" }}</strong></div>
               </div>
@@ -976,7 +1112,20 @@ function modStatusTone(status) {
               </div>
             </div>
             <div v-else-if="ctx.modTab === '物品'" class="drawer-tab-panel active">
-              <div class="drawer-section mod-detail-section">
+              <section v-if="selectedModHasUncensors" class="drawer-section mod-detail-section mod-uncensor-section" aria-label="解码资源">
+                <span class="drawer-section-title">解码资源</span>
+                <div v-if="ctx.selectedModUncensors?.loading" class="detail-inline-state">正在读取解码资源...</div>
+                <div v-else-if="ctx.selectedModUncensors?.error" class="detail-inline-state">{{ ctx.selectedModUncensors.error }}</div>
+                <div v-else-if="!ctx.selectedModUncensors?.entries.length" class="detail-inline-state">暂无解码资源</div>
+                <div v-for="(entry, index) in ctx.selectedModUncensors?.entries" v-else :key="index" class="kv mod-kv">
+                  <span>{{ uncensorRoleLabels[entry.role] }}</span>
+                  <div class="mod-uncensor-label">
+                    <strong>{{ entry.name || entry.guid }}</strong>
+                    <span v-if="entry.name && entry.name !== entry.guid">{{ entry.guid }}</span>
+                  </div>
+                </div>
+              </section>
+              <div v-if="!selectedModHasUncensors || ctx.selectedMod.itemCount > 0 || ctx.selectedModItems.length" class="drawer-section mod-detail-section">
                 <span class="drawer-section-title">物品</span>
                 <div v-if="ctx.selectedModItemsLoading" class="detail-inline-state">正在加载关联物品...</div>
                 <div v-else-if="ctx.selectedModItemsError" class="detail-inline-state">{{ ctx.selectedModItemsError }}</div>
@@ -988,8 +1137,8 @@ function modStatusTone(status) {
                       <span v-else>{{ item.status === "ready" ? (ctx.isMapSceneItem(item) ? "MAP" : "PNG") : "MISS" }}</span>
                     </span>
                     <div class="related-item-main">
-                      <strong>{{ item.name }}</strong>
-                      <p class="subtext mono">{{ ctx.relatedItemCategoryLabel(item) }}</p>
+                      <strong :title="item.name">{{ item.name }}</strong>
+                      <p class="subtext mono" :title="ctx.relatedItemCategoryLabel(item)">{{ ctx.relatedItemCategoryLabel(item) }}</p>
                     </div>
                     <span class="badge" :class="ctx.badgeClass(item.status)">{{ item.status }}</span>
                   </button>
@@ -1000,11 +1149,12 @@ function modStatusTone(status) {
               <div class="drawer-section mod-detail-section">
                 <span class="drawer-section-title">诊断摘要</span>
                 <div class="kv mod-kv"><span>扫描状态</span><strong>{{ ctx.selectedMod.status }}</strong></div>
-                <div class="kv mod-kv"><span>错误信息</span><strong>{{ ctx.selectedModDiagnosticSummary }}</strong></div>
+                <div class="kv mod-kv mod-diagnostic-summary"><span>问题说明</span><strong>{{ ctx.selectedModDiagnosticSummary }}</strong></div>
               </div>
               <div class="drawer-section mod-detail-section">
                 <span class="drawer-section-title">异常详情</span>
                 <div v-if="ctx.unity3dRepairResult" class="detail-inline-state repair-result-state">
+                  <template v-if="ctx.unity3dRepairResult.status === 'partial'">部分完成，仍有未处理文件；</template>
                   压缩前 {{ ctx.formatBytes(ctx.unity3dRepairResult.size_before) }}，压缩后 {{ ctx.formatBytes(ctx.unity3dRepairResult.size_after) }}；
                   {{ ctx.unity3dRepairResult.size_delta <= 0 ? "减少" : "增加" }} {{ ctx.formatByteChange(ctx.unity3dRepairResult.size_delta) }}
                   （{{ Math.abs(Number(ctx.unity3dRepairResult.size_change_percent || 0)).toFixed(1) }}%）
@@ -1016,21 +1166,31 @@ function modStatusTone(status) {
                   <article v-for="issue in ctx.selectedModDiagnosticGroups" :key="issue.type + ':' + issue.path" class="diagnostic-card">
                     <div class="diagnostic-card-head">
                       <strong>{{ issue.title }}</strong>
-                      <span class="badge" :class="ctx.badgeClass(issue.badgeStatus)">{{ issue.affected_count }} items</span>
+                      <span class="badge" :class="ctx.badgeClass(issue.badgeStatus)">{{ issue.affected_count }} {{ issue.type === 'unity3d' ? '件物品' : '项' }}</span>
                     </div>
-                    <div v-if="issue.type === 'unity3d' && issue.status === 'missing'" class="kv mod-kv unity3d-file-kv">
-                      <span>Unity3D 文件</span><strong class="mono">{{ ctx.unity3dIssueFileName(issue) }}</strong>
+                    <div v-if="issue.type === 'unity3d' && ['missing', 'in_game', 'not_in_mod'].includes(issue.status)" class="kv mod-kv unity3d-file-kv">
+                      <span>引用路径</span><strong class="mono">{{ issue.path }}</strong>
                     </div>
-                    <div v-if="issue.type === 'unity3d' && ['in_game', 'not_in_mod'].includes(issue.status) && issue.game_path" class="kv mod-kv unity3d-file-kv">
-                      <span>当前所在位置</span><strong class="mono" :title="issue.game_path || '-'">{{ issue.game_path || "-" }}</strong>
+                    <div v-if="issue.referenceUsage" class="kv mod-kv unity3d-file-kv">
+                      <span>资源用途</span><strong>{{ issue.referenceUsage }}</strong>
                     </div>
-                    <div v-if="issue.type === 'unity3d' && ['in_game', 'not_in_mod'].includes(issue.status)" class="kv mod-kv unity3d-file-kv">
+                    <div v-if="issue.other_zipmods?.length" class="kv mod-kv unity3d-file-kv">
+                      <span>提供模组</span>
+                      <strong class="diagnostic-provider-list" :title="issue.other_zipmods.map(provider => provider.path).join('\n')">{{ issue.other_zipmods.map(provider => ctx.diagnosticFileName(provider.path)).join('\n') }}</strong>
+                    </div>
+                    <div v-else-if="issue.type === 'unity3d' && ['in_game', 'not_in_mod'].includes(issue.status)" class="kv mod-kv unity3d-file-kv">
                       <span>资源来源</span><strong>{{ issue.source === 'other_zipmod' ? '其它 zipmod' : '游戏目录' }}</strong>
                     </div>
-                    <div v-if="issue.type === 'unity3d' && issue.other_zipmods?.length" class="affected-items">
-                      <span v-for="provider in issue.other_zipmods" :key="provider.path" class="badge neutral" :title="provider.path">提供：{{ provider.path.split(/[\\/]/).filter(Boolean).pop() || provider.path }}</span>
+                    <div v-if="issue.type === 'unity3d' && ['in_game', 'not_in_mod'].includes(issue.status) && issue.game_path" class="kv mod-kv unity3d-file-kv">
+                      <span>游戏目录路径</span><strong class="mono">{{ issue.game_path }}</strong>
                     </div>
-                    <div v-if="issue.type !== 'thumbnail'" class="affected-items">
+                    <div v-if="issue.type === 'unity3d' && issue.affected_items?.length" class="kv mod-kv unity3d-file-kv">
+                      <span>受影响物品</span>
+                      <div class="affected-items">
+                        <span v-for="item in issue.affected_items" :key="item.id" class="badge neutral">{{ item.name || item.item_id }}</span>
+                      </div>
+                    </div>
+                    <div v-else-if="issue.type !== 'thumbnail'" class="affected-items">
                       <span v-for="item in issue.affected_items" :key="item.id" class="badge neutral">{{ item.name || item.item_id }}</span>
                     </div>
                     <button
@@ -1153,7 +1313,21 @@ function modStatusTone(status) {
         <div v-if="!ctx.itemGameApplySpec(ctx.itemContextMenu.item).supported" class="item-context-boundary">
           {{ ctx.itemGameApplySpec(ctx.itemContextMenu.item).reason }}
         </div>
-        <button v-if="!ctx.itemContextMenu.item?.isBuiltin" type="button" class="item-context-action" role="menuitem" @click="ctx.locateSourceMod(ctx.itemContextMenu.item); ctx.closeItemContextMenu()">定位来源模组</button>
+        <div v-if="!ctx.itemContextMenu.item?.isBuiltin" class="item-context-source-row">
+          <button type="button" class="item-context-action" role="menuitem" @click="ctx.locateSourceMod(ctx.itemContextMenu.item); ctx.closeItemContextMenu()">定位所属模组</button>
+          <button
+            type="button"
+            class="item-context-folder-button"
+            role="menuitem"
+            aria-label="打开所属模组文件夹并选中文件"
+            title="打开所属模组文件夹并选中文件"
+            @click.stop="ctx.openItemSourceModInFolder(ctx.itemContextMenu.item)"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v2M3 7v12a1 1 0 0 0 1 1h15a1 1 0 0 0 1-.8L22 10H7l-3 9" />
+            </svg>
+          </button>
+        </div>
         <button
           v-if="!ctx.itemContextMenu.item?.isBuiltin"
           type="button"
@@ -1309,7 +1483,7 @@ function modStatusTone(status) {
             <strong>从外部导入</strong>
             <small>选择一张本地 PNG 图片</small>
           </button>
-          <button type="button" class="thumbnail-source-card preview-source" :disabled="!modelPreviewReady || thumbnailChoiceBusy" @click="importThumbnailFromPreview">
+          <button type="button" class="thumbnail-source-card preview-source" :disabled="thumbnailCaptureDisabled" @click="importThumbnailFromPreview">
             <span class="thumbnail-source-index">02</span>
             <strong>{{ thumbnailChoiceBusy ? "正在生成…" : "使用 3D 截图" }}</strong>
             <small>{{ modelPreviewReady ? "采用当前旋转与缩放视角" : "请先加载上方 3D 模型" }}</small>
@@ -1323,3 +1497,12 @@ function modStatusTone(status) {
     </div>
   </Teleport>
 </template>
+
+<style scoped>
+.mod-uncensor-label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+</style>

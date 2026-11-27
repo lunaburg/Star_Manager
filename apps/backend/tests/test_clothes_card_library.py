@@ -117,6 +117,29 @@ class ClothesCardLibraryTests(unittest.TestCase):
                 list_clothes_cards(str(game), "female", offset=0, limit=1, index_path=index_path)
                 self.assertEqual(inspect_listing.call_count, 4)
 
+    def test_unpaged_list_continues_indexing_after_the_first_scan_budget(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            game, coordinate = self.make_game(root)
+            for name in ("a", "b", "c", "d"):
+                (coordinate / "female" / f"{name}.png").write_bytes(b"clothes")
+
+            with (
+                patch("star_manager.services.card_library.is_hs2_game_dir", return_value=True),
+                patch("star_manager.services.card_library._CLOTHES_CARD_INDEX_SCAN_BUDGET", 2),
+                patch("star_manager.services.card_library.inspect_clothes_card_listing_file",
+                      return_value={"name": "Card"}) as inspect_listing,
+            ):
+                index_path = root / "clothes.sqlite"
+                first = list_clothes_cards(str(game), "female", index_path=index_path)
+                complete = list_clothes_cards(str(game), "female", index_path=index_path)
+
+            self.assertTrue(first["indexing"])
+            self.assertEqual([card["filename"] for card in first["cards"]], ["a.png", "b.png"])
+            self.assertFalse(complete["indexing"])
+            self.assertEqual([card["filename"] for card in complete["cards"]], ["a.png", "b.png", "c.png", "d.png"])
+            self.assertEqual(inspect_listing.call_count, 4)
+
     def test_tree_uses_valid_clothes_count_after_background_index_completes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             game, coordinate = self.make_game(Path(temp_dir))
@@ -125,7 +148,8 @@ class ClothesCardLibraryTests(unittest.TestCase):
                 coordinate / "female" / "valid-two.png",
             ]
             ordinary = coordinate / "female" / "ordinary.png"
-            for file_path in [*valid_files, ordinary]:
+            invalid_male = coordinate / "male" / "ordinary.png"
+            for file_path in [*valid_files, ordinary, invalid_male]:
                 file_path.write_bytes(b"clothes")
 
             parsed = {
@@ -146,6 +170,9 @@ class ClothesCardLibraryTests(unittest.TestCase):
             female = next(child for child in tree["tree"]["children"] if child["name"] == "female")
             self.assertEqual(female["count"], 2)
             self.assertFalse(female["count_is_candidate"])
+            male = next(child for child in tree["tree"]["children"] if child["name"] == "male")
+            self.assertEqual(male["count"], 0)
+            self.assertFalse(male["count_is_candidate"])
             self.assertEqual(tree["total"], 2)
 
     def test_detail_returns_parsed_summary_and_rejects_character_paths(self):

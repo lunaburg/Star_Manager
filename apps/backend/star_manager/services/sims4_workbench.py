@@ -62,12 +62,10 @@ def _bake_t_pose_with_blender(
     jobs = []
     for item in exports:
         relative_skin_path = str(item.get("skin_data_relative_path") or "")
-        if not relative_skin_path:
-            continue
         jobs.append(
             {
                 "fbx_path": str(output_dir / str(item.get("file") or "")),
-                "skin_path": str(output_dir / relative_skin_path),
+                "skin_path": str(output_dir / relative_skin_path) if relative_skin_path else "",
             }
         )
     if not jobs:
@@ -126,10 +124,19 @@ def _bake_t_pose_with_blender(
         raise RuntimeError(f"T-Pose 纯网格导出失败：{failure_message}")
     if len(results) != len(jobs):
         raise RuntimeError("Blender 没有返回完整的 T-Pose 导出结果")
+    if any(
+        not item.get("tangent_space_rebuilt") or not item.get("tangent_space_verified")
+        for item in results
+    ):
+        raise RuntimeError("Blender 没有完成全部 FBX 的切线空间重建和验证")
 
     results_by_path = {
         str(Path(item["fbx_path"]).resolve()).casefold(): item for item in results
     }
+    if set(results_by_path) != {
+        str(Path(job["fbx_path"]).resolve()).casefold() for job in jobs
+    }:
+        raise RuntimeError("Blender 返回的 FBX 文件与导出任务不匹配")
     for item in exports:
         fbx_path = (output_dir / str(item.get("file") or "")).resolve()
         processing = results_by_path.get(str(fbx_path).casefold())
@@ -201,12 +208,19 @@ def _bake_t_pose_with_blender(
                 "reverse_duplicate_multi_face_groups": int(
                     processing.get("reverse_duplicate_multi_face_groups") or 0
                 ),
+                "tangent_space_rebuilt": True,
+                "tangent_space_verified": True,
+                "tangent_space_normals_rebuilt": bool(
+                    processing.get("tangent_space_normals_rebuilt")
+                ),
+                "tangent_uv_layers": processing.get("tangent_uv_layers") or [],
             }
         )
     manifest["rigged_model_count"] = 0
     manifest["t_pose_model_count"] = sum(
         bool(item.get("t_pose_baked")) for item in exports
     )
+    manifest["tangent_space_model_count"] = len(exports)
     manifest.pop("skeleton_template", None)
     manifest["t_pose_bake"] = {
         "source_file": ts4_template_path.name,
@@ -249,8 +263,13 @@ def _finalize_static_export(output_dir: Path, manifest: dict) -> None:
         item["skeleton_bones"] = 0
         item["weighted_bones"] = 0
         item["weighted_vertices"] = 0
+        item["tangent_space_rebuilt"] = False
+        item["tangent_space_verified"] = False
+        item["tangent_space_normals_rebuilt"] = False
+        item["tangent_uv_layers"] = []
     manifest["rigged_model_count"] = 0
     manifest["t_pose_model_count"] = 0
+    manifest["tangent_space_model_count"] = 0
     shutil.rmtree(output_dir / ".skin_work", ignore_errors=True)
     (output_dir / "extraction_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -354,12 +373,18 @@ def export_sims4_package_lod0_fbx(
         if t_pose_model_count
         else ""
     )
+    tangent_space_model_count = sum(bool(item.get("tangent_space_verified")) for item in exports)
+    tangent_message = (
+        f"，已重建 {tangent_space_model_count} 个模型的切线空间"
+        if tangent_space_model_count
+        else "，未配置 Blender，未重建切线空间"
+    )
     return {
         "ok": True,
         "message": (
             f"已导出 {len(exports)} 个 LOD0 FBX 模型和 "
             f"{len(texture_items)} 张贴图{t_pose_message}{removal_message}"
-            f"{reverse_cleanup_message}{reverse_skip_message}"
+            f"{reverse_cleanup_message}{reverse_skip_message}{tangent_message}"
         ),
         "data": {
             "package_path": str(source),
@@ -368,6 +393,7 @@ def export_sims4_package_lod0_fbx(
             "exported_model_count": len(exports),
             "rigged_model_count": rigged_model_count,
             "t_pose_model_count": t_pose_model_count,
+            "tangent_space_model_count": tangent_space_model_count,
             "texture_count": len(texture_items),
             "rle2_resource_count": int(manifest.get("rle2_resource_count") or 0),
             "geom_resource_count": int(manifest.get("geom_resource_count") or 0),

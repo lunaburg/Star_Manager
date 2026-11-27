@@ -3,6 +3,9 @@ import { onBeforeUnmount, onMounted, ref } from "vue";
 
 import blenderIcon from "../../assets/blender-icon.png";
 import sb3utilityIcon from "../../assets/sb3utility-icon.png";
+import { useAppUpdate } from "../../appUpdate";
+
+const { state: appUpdate, busy: updateBusy, message: updateMessage, check: checkUpdate, download: downloadUpdate, install: installUpdate } = useAppUpdate();
 
 const { ctx } = defineProps({
   ctx: { type: Object, required: true }
@@ -15,7 +18,6 @@ const startupViews = [
   { value: "mods", label: "模组管理" },
   { value: "workbench", label: "工作台" },
   { value: "plugins", label: "插件管理" },
-  { value: "logs", label: "运行日志" },
   { value: "settings", label: "设置" }
 ];
 
@@ -31,7 +33,8 @@ const settingNavGroups = [
     label: "启动与外观",
     items: [
       { id: "startup", label: "启动与检查" },
-      { id: "wallpaper", label: "应用壁纸" }
+      { id: "updates", label: "应用更新" },
+      { id: "personalization", label: "个性化" }
     ]
   },
   {
@@ -163,14 +166,54 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-wallpaper" data-settings-section="wallpaper" class="panel settings-section settings-section--wallpaper">
+      <section id="settings-updates" data-settings-section="updates" class="panel settings-section">
+        <div class="settings-section-body">
+          <div class="settings-section-head"><div><h2>应用更新</h2></div></div>
+          <div class="setting-row app-update-setting-row" :aria-busy="updateBusy">
+            <span class="setting-copy">
+              <strong>Star_Manager <span v-if="appUpdate.currentVersion">{{ appUpdate.currentVersion }}</span></strong>
+              <small :class="{ 'app-update-error': appUpdate.error }" role="status">{{ updateMessage }}</small>
+            </span>
+            <div class="app-update-actions">
+              <button v-if="appUpdate.status === 'available'" type="button" class="primary" @click="downloadUpdate">下载更新</button>
+              <button v-else-if="appUpdate.status === 'downloaded'" type="button" class="primary" @click="installUpdate">重启更新</button>
+              <button v-else type="button" :disabled="!appUpdate.enabled || updateBusy" @click="checkUpdate">{{ appUpdate.status === 'checking' ? '检查中…' : '检查更新' }}</button>
+            </div>
+          </div>
+          <progress v-if="appUpdate.status === 'downloading'" class="app-update-progress" :value="appUpdate.percent" max="100" aria-label="更新下载进度"></progress>
+        </div>
+      </section>
+
+      <section id="settings-personalization" data-settings-section="personalization" class="panel settings-section settings-section--wallpaper">
         <div class="settings-section-body">
           <div class="settings-section-head">
             <div>
-              <h2>应用壁纸</h2>
+              <h2>个性化</h2>
             </div>
           </div>
 
+          <h3 class="personalization-setting-title">界面字体</h3>
+          <div class="interface-font-setting" :aria-busy="ctx.interfaceFontBusy">
+            <div class="interface-font-controls">
+              <select
+                :value="ctx.interfaceFontDraft.uiFontFile ? '__imported__' : ctx.interfaceFontDraft.uiFontFamily"
+                aria-label="界面字体"
+                :disabled="ctx.interfaceFontBusy"
+                @change="ctx.selectInterfaceSystemFont($event.target.value)"
+              >
+                <option v-if="ctx.interfaceFontDraft.uiFontFile" value="__imported__">{{ ctx.interfaceFontDraft.uiFontLabel || '导入字体' }}（待应用）</option>
+                <option value="Microsoft YaHei UI">Microsoft YaHei UI</option>
+              </select>
+            </div>
+            <div class="interface-font-actions">
+              <button type="button" class="primary" :disabled="ctx.interfaceFontBusy || !ctx.interfaceFontDirty" @click="ctx.applySelectedInterfaceFont">应用字体</button>
+              <button type="button" class="primary" :disabled="ctx.interfaceFontBusy" title="支持 TTF、OTF、WOFF、WOFF2，最大 50 MB" @click="ctx.importInterfaceFont">导入字体</button>
+              <button type="button" :disabled="ctx.interfaceFontBusy" @click="ctx.selectInterfaceSystemFont('Microsoft YaHei UI')">恢复默认</button>
+            </div>
+            <small v-if="ctx.interfaceFontNotice?.message" :class="{ 'interface-font-error': ctx.interfaceFontNotice.type === 'error' }" :role="ctx.interfaceFontNotice.type === 'error' ? 'alert' : 'status'">{{ ctx.interfaceFontNotice.message }}</small>
+          </div>
+
+          <h3 class="personalization-setting-title">应用壁纸</h3>
           <div class="wallpaper-setting-card">
             <button
               type="button"
@@ -184,7 +227,7 @@ onBeforeUnmount(() => {
                 <circle cx="10" cy="14.5" r=".7" fill="currentColor" stroke="none"></circle>
               </svg>
             </button>
-            <div class="wallpaper-setting-preview" aria-hidden="true">
+            <div class="wallpaper-setting-preview personalization-setting-preview" aria-hidden="true">
               <video v-if="ctx.wallpaperIsVideo" :src="ctx.wallpaperSource" muted autoplay loop playsinline></video>
               <img v-else :src="ctx.wallpaperSource" alt="" />
               <span>{{ ctx.wallpaperIsVideo ? "MP4" : "IMAGE" }}</span>
@@ -213,6 +256,20 @@ onBeforeUnmount(() => {
               @click="ctx.updateManagerSetting('wallpaperAudioEnabled', !ctx.managerSettings.wallpaperAudioEnabled)"
             ><span></span></button>
           </div>
+          <h3 class="personalization-setting-title">开始页封面</h3>
+          <div class="wallpaper-setting-card">
+            <div class="wallpaper-setting-preview personalization-setting-preview">
+              <img :src="ctx.startCoverSource" alt="开始页封面预览" @error="ctx.handleStartCoverError" />
+            </div>
+            <div class="wallpaper-setting-copy">
+              <strong>{{ ctx.managerSettings.startCoverPath || "使用内置默认封面" }}</strong>
+              <small v-if="ctx.startCoverLoadFailed" role="status">图片无法读取，已显示默认封面。请重新选择。</small>
+              <div class="wallpaper-setting-actions">
+                <button type="button" class="primary" @click="ctx.selectStartCover">选择</button>
+                <button v-if="ctx.managerSettings.startCoverPath" type="button" @click="ctx.clearStartCover">恢复默认</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -235,6 +292,21 @@ onBeforeUnmount(() => {
             </select>
           </label>
 
+          <div class="settings-path-row">
+            <div class="settings-mod-directory-row">
+              <span id="settings-mod-directories-label" class="setting-copy"><strong>附属模组目录</strong></span>
+              <button type="button" :disabled="ctx.isBusy || ctx.auxiliaryModDirectory.busy" @click="ctx.updateAuxiliaryModDirectories()">添加目录</button>
+            </div>
+            <ul v-if="ctx.managerSettings.auxiliaryModDirs.length" class="settings-mod-directory-list" aria-labelledby="settings-mod-directories-label">
+              <li v-for="directory in ctx.managerSettings.auxiliaryModDirs" :key="directory" class="settings-mod-directory-row">
+                <span class="setting-copy"><small :title="directory">{{ directory }}</small></span>
+                <button type="button" :aria-label="`移除目录 ${directory}`" :disabled="ctx.isBusy || ctx.auxiliaryModDirectory.busy" @click="ctx.updateAuxiliaryModDirectories(directory)">移除</button>
+              </li>
+            </ul>
+            <small v-if="ctx.auxiliaryModDirectory.error" class="interface-font-error" role="alert">{{ ctx.auxiliaryModDirectory.error }}</small>
+            <small v-else-if="ctx.auxiliaryModDirectory.message" role="status">{{ ctx.auxiliaryModDirectory.message }}</small>
+            <small v-else>与游戏 mods 目录一起建库并检测重复模组。</small>
+          </div>
         </div>
       </section>
 
@@ -367,3 +439,20 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.settings-mod-directory-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-mod-directory-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+</style>

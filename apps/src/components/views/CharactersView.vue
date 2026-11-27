@@ -30,17 +30,14 @@ function registerActiveCardGrid() {
 
 function handleCharacterCardGridScroll(event) {
   ctx.captureCardLibraryScrollPosition("character", event?.currentTarget);
-  ctx.handleCharacterCardGridScroll(event);
 }
 
 function handleClothesCardGridScroll(event) {
   ctx.captureCardLibraryScrollPosition("clothes", event?.currentTarget);
-  ctx.handleClothesCardGridScroll(event);
 }
 
 function handleSceneCardGridScroll(event) {
   ctx.captureCardLibraryScrollPosition("scene", event?.currentTarget);
-  ctx.handleSceneCardGridScroll(event);
 }
 
 onMounted(() => {
@@ -236,6 +233,10 @@ const PROPERTY_PARTS = [
 ];
 
 function dependencyDescriptor(dependency) {
+  if (dependency?.dependency_type === "uncensor") {
+    const part = { body: "身体解码", penis: "阴茎解码", balls: "睾丸解码" }[dependency.category_no];
+    return { group: dependency.matched ? "body" : "missing-mod", part: part || "解码模组" };
+  }
   if (dependency?.displayMode === "mod") {
     return { group: "missing-mod", part: "模组" };
   }
@@ -276,6 +277,9 @@ function dependencyStatus(dependency, remoteState = null) {
     return { label: "游戏本体", state: "matched" };
   }
   if (dependency.matched) return { label: "已匹配", state: "matched" };
+  if (dependency.dependency_type === "uncensor") {
+    return { label: "解码模组未匹配", state: "mod-unavailable" };
+  }
   if (dependency.displayMode === "mod" && dependency.zipmod) {
     return {
       label: "模组存在 物品缺失",
@@ -958,7 +962,7 @@ const cardModeMeta = computed(() => {
                               v-for="dependency in group.items"
                               :key="dependency.id"
                               class="card-dependency-item"
-                              :class="[dependency.status.state, { 'has-inline-progress': ctx.cardDependencyInlineProgress(dependency), 'mod-dependency': dependency.displayMode === 'mod' }]"
+                              :class="[dependency.status.state, { 'has-inline-progress': ctx.cardDependencyInlineProgress(dependency), 'mod-dependency': dependency.displayMode === 'mod' || dependency.dependency_type === 'uncensor' }]"
                               role="button"
                               tabindex="0"
                               :title="`${dependency.partLabel} · ${dependency.property || '无内部属性'} · ${dependency.status.label}`"
@@ -966,7 +970,7 @@ const cardModeMeta = computed(() => {
                               @keydown.enter.prevent="ctx.openCardDependencyItem(dependency)"
                               @keydown.space.prevent="ctx.openCardDependencyItem(dependency)"
                             >
-                              <span v-if="dependency.displayMode !== 'mod'" class="item-thumb" :class="dependency.item ? ctx.badgeClass(dependency.item.status) : 'missing'">
+                              <span v-if="dependency.displayMode !== 'mod' && dependency.dependency_type !== 'uncensor'" class="item-thumb" :class="dependency.item ? ctx.badgeClass(dependency.item.status) : 'missing'">
                                 <LazyThumbnail
                                   v-if="dependency.item?.thumbnailUrl"
                                   :src="dependency.item.thumbnailUrl"
@@ -978,8 +982,8 @@ const cardModeMeta = computed(() => {
                                 <strong>{{ dependency.displayName }}</strong>
                                 <span class="dependency-item-meta">
                                   <span class="dependency-part-label">{{ dependency.partLabel }}</span>
-                                  <small v-if="dependency.displayMode !== 'mod'">{{ dependency.sourceName }}</small>
-                                  <small v-else class="dependency-missing-count">包含（{{ dependency.missingDependencyCount || 1 }}）个缺失物品</small>
+                                  <small v-if="dependency.displayMode !== 'mod' && (dependency.dependency_type !== 'uncensor' || dependency.zipmod)">{{ dependency.sourceName }}</small>
+                                  <small v-else-if="dependency.displayMode === 'mod'" class="dependency-missing-count">包含（{{ dependency.missingDependencyCount || 1 }}）个缺失物品</small>
                                 </span>
                               </span>
                               <span class="dependency-match-actions">
@@ -1030,13 +1034,13 @@ const cardModeMeta = computed(() => {
                                     <template v-if="ctx.cardDependencyInlineProgress(dependency).phase === 'download'">
                                       <div class="dependency-inline-progress-stage download">
                                         <div class="dependency-inline-progress-track"><span :style="{ width: `${ctx.cardDependencyInlineProgress(dependency).downloadProgress}%` }"></span></div>
-                                        <small>{{ ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).downloadedBytes) }}</small>
+                                        <small :title="ctx.cardDependencyInlineProgress(dependency).message">{{ ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).downloadedBytes) }} / {{ ctx.cardDependencyInlineProgress(dependency).totalBytes > 0 ? ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).totalBytes) : '大小未知' }}</small>
                                       </div>
                                     </template>
                                     <template v-else-if="ctx.cardDependencyInlineProgress(dependency).phase === 'install'">
                                       <div class="dependency-inline-progress-stage install">
                                         <div class="dependency-inline-progress-track"><span :style="{ width: `${ctx.cardDependencyInlineProgress(dependency).installProgress}%` }"></span></div>
-                                        <small>正在写入索引</small>
+                                        <small>{{ ctx.cardDependencyInlineProgress(dependency).message }}</small>
                                       </div>
                                     </template>
                                   </div>
@@ -1465,8 +1469,7 @@ const cardModeMeta = computed(() => {
           :selected-id="ctx.selectedClothesDetailPath"
           @card-click="ctx.handleClothesCardClick"
         />
-        <div v-if="ctx.clothesLibrary.loadingMore" class="clothes-card-load-more">正在继续识别服装卡…</div>
-        <div v-else-if="ctx.clothesLibrary.indexing" class="clothes-card-load-more">正在识别当前目录中的服装卡…</div>
+        <div v-if="ctx.clothesLibrary.indexing && ctx.visibleClothesCards.length" class="clothes-card-load-more">正在识别当前目录中的服装卡…</div>
       </div>
     </section>
 
@@ -1707,7 +1710,6 @@ const cardModeMeta = computed(() => {
           aria-label="场景卡列表"
           @card-click="ctx.handleSceneCardClick"
         />
-        <div v-if="ctx.sceneLibrary.loadingMore" class="clothes-card-load-more">正在继续读取场景卡…</div>
       </div>
     </section>
 
@@ -1932,13 +1934,13 @@ const cardModeMeta = computed(() => {
                           <template v-if="ctx.cardDependencyInlineProgress(dependency).phase === 'download'">
                             <div class="dependency-inline-progress-stage download">
                               <div class="dependency-inline-progress-track"><span :style="{ width: `${ctx.cardDependencyInlineProgress(dependency).downloadProgress}%` }"></span></div>
-                              <small>{{ ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).downloadedBytes) }}</small>
+                              <small :title="ctx.cardDependencyInlineProgress(dependency).message">{{ ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).downloadedBytes) }} / {{ ctx.cardDependencyInlineProgress(dependency).totalBytes > 0 ? ctx.formatDownloadedBytes(ctx.cardDependencyInlineProgress(dependency).totalBytes) : '大小未知' }}</small>
                             </div>
                           </template>
                           <template v-else-if="ctx.cardDependencyInlineProgress(dependency).phase === 'install'">
                             <div class="dependency-inline-progress-stage install">
                               <div class="dependency-inline-progress-track"><span :style="{ width: `${ctx.cardDependencyInlineProgress(dependency).installProgress}%` }"></span></div>
-                              <small>正在写入索引</small>
+                              <small>{{ ctx.cardDependencyInlineProgress(dependency).message }}</small>
                             </div>
                           </template>
                         </div>

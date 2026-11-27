@@ -12,11 +12,11 @@ using System.Reflection;
 
 [assembly: System.Reflection.AssemblyCompanyAttribute("StarManager.CharacterCardReadProbe")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
-[assembly: System.Reflection.AssemblyFileVersionAttribute("0.2.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.2.0+8046d99ca413b0c4a209f3fe8d29a68b96526416")]
+[assembly: System.Reflection.AssemblyFileVersionAttribute("0.3.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.3.1+d8e9507b62bd12548b035ae33413d85309de10df")]
 [assembly: System.Reflection.AssemblyProductAttribute("StarManager.CharacterCardReadProbe")]
 [assembly: System.Reflection.AssemblyTitleAttribute("StarManager.CharacterCardReadProbe")]
-[assembly: System.Reflection.AssemblyVersionAttribute("0.2.0.0")]
+[assembly: System.Reflection.AssemblyVersionAttribute("0.3.1.0")]
 
 // 由 MSBuild WriteCodeFragment 类生成。
 

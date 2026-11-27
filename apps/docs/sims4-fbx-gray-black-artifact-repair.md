@@ -249,3 +249,41 @@
 ### 适用边界
 
 导入 Unity/SB3Utility 时应让导入器使用 FBX 自带 Normals/Tangents，并确认实际绑定 `*.tangent-repaired.fbx`。如果导入器强制重新计算切线，应同时关闭“使用源自定义法线”或使用与 FBX tangent 一致的法线重建设置；若仍有黑块，再检查 shader 的 UV 通道、Alpha/Cutout、双面 `VFACE` 和其它网格相交情况。
+
+## 2026-10-31 T054 颈后绑带黑三角案例
+
+### 问题与诊断
+
+源文件为 `D:\Workspace\Star_workspace\T054\abdata\chara\yukilat\yukilat_T054_1\T054_obj\meshes0.fbx`，截图中颈后垂下的绑带出现黑三角。源 FBX 7700 包含 9,445 个顶点、16,109 个三角面、48,327 个面角、`map0` / `map1` 两套 UV、1 个材质和蒙皮骨架。
+
+源文件仅有 1 层按顶点存储的 tangent，没有 binormal；其中 32 个 tangent 为无效零向量，部分位于颈后绑带及其末端。两套 UV 分别有 1,942 / 1,946 个退化三角形。共享边绕序检查没有提出翻面候选，位置容差 `0.001`、法线点积 `-0.995` 的重合反向面扫描为 0 组，几何零面积面为 0。虽然导入的角点法线与几何面法线存在 264 个方向冲突候选，但没有据此自动翻面；全局 Recalculate Outside 还会涉及大量开放面片，因此本次保留原几何绕序和自定义法线。
+
+### 修复与验证
+
+使用 `apps/scripts/blender_repair_fbx_tangents.py` 保留源自定义法线，为两套 UV 重建 MikkTSpace tangent/binormal，生成 `meshes0.fixed.fbx`，不覆盖源文件。输出采用 Blender 导出的 FBX 7400。
+
+- 输出包含 2 层 tangent 和 2 层 binormal，每层 48,327 个向量；4 层无效向量均为 0。
+- 重新导入后顶点数、三角面数、面角数、面索引顺序、材质、骨架名称和顶点组结构一致。
+- UV 和蒙皮权重逐值差异为 0，角点法线最小点积为 `0.99999969`；世界坐标最大差异约 `9.32e-10`，骨骼世界矩阵最大差异约 `9.18e-8`。
+- 源 SHA-256：`1b61334c54c28870cd0e5083c5ee60576cf50f451be9682ab3e10add0657a1d4`。
+- 输出 SHA-256：`4f41f0bba1596ce9c787c50f8444f2cf281519d4bbe43654135f8b13d009e711`。
+
+### 验证边界
+
+已确认并修复源 FBX 的无效切线和缺少副切线问题；中性材质及主 UV 漫反射离线预览未重现截图中的黑三角，尚未在实际游戏 shader 下验证修复效果。导入 Unity/SB3Utility 时使用副本自带的 Normals/Tangents。若仍有黑三角，需检查实际加载文件、导入器切线设置及 shader 双面处理，不能仅凭本次离线检查宣称游戏效果已验证。原有退化 UV 保留，避免改变贴图映射。
+
+## 2026-10-31 T063 上衣黑三角案例
+
+源文件：`D:\Workspace\Star_workspace\T063\SEOULSOUL_2026__161_Top_lod0_fbx\SEOULSOUL_2026__161_Top_model01_lod0_BDBB3E5CF1DD6230.fbx`。用户要求沿用前述切线空间修复思路。
+
+源文件为 FBX 7400，含 4,683 个顶点、7,456 个三角面、22,368 个面角、2 套 UV、1 个材质及蒙皮骨架，没有显式 tangent/binormal。`UVChannel_1` / `UVChannel_2` 分别有 402 / 411 个退化 UV 三角形。自定义法线方向冲突、共享边绕序候选、零面积几何面均为 0；位置容差 `0.001`、法线点积 `-0.995` 的重合反向面扫描为 0 组。
+
+使用 `apps/scripts/blender_repair_fbx_tangents.py` 保留自定义法线并为两套 UV 写入 MikkTSpace tangent/binormal，输出 `SEOULSOUL_2026__161_Top_model01_lod0_BDBB3E5CF1DD6230.fixed.fbx`。不翻面、不删除面、不重建 UV；源文件哈希和修改时间未改变。
+
+- 输出仍为 FBX 7400；2 层 tangent、2 层 binormal 各含 22,368 个向量，全部有限且非零。
+- 重新导入后网格计数、面索引顺序、材质、骨架名称、顶点组结构一致；世界顶点坐标、UV 和蒙皮权重逐值差异为 0。
+- 角点法线最小点积约 `0.99999975`，骨骼世界矩阵最大差异约 `1.22e-7`。
+- 源 SHA-256：`3db1b09ddf4c6f750858d06bfa65facaaea407e8421740f15b67c80f24a2bc43`。
+- 输出 SHA-256：`98367cbad8d9db693d29603987d36d66d58e6f2890792964cd3fd0cf915a8635`。
+
+本次确认并修复缺失切线空间数据；尚未在游戏中验证黑三角是否消失。导入 Unity/SB3Utility 时使用修复副本自带 Normals/Tangents。原有退化 UV 保留，以免改变贴图映射；若仍有黑块，继续检查实际加载文件、导入器切线设置、UV 通道及双面 shader。

@@ -3,11 +3,18 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import StartView from "./components/views/StartView.vue";
 import CardCoverCropper from "./components/CardCoverCropper.vue";
 import ViewLoading from "./components/ViewLoading.vue";
+import AppUpdateNotice from "./components/AppUpdateNotice.vue";
+import WorkspacePage from "./components/WorkspacePage.vue";
 import { getAchievementIcon } from "./achievementIcons";
+import { applyInterfaceFont, DEFAULT_UI_FONT } from "./interfaceFont";
+import { START_PLUGIN_DEFINITIONS, resolveStartPlugins } from "./startPlugins";
+import { applyRemoteModProgress, remoteModInlineProgress } from "./remoteModProgress";
 import characterCardTypeIcon from "./assets/card-type-character.svg";
 import clothesCardTypeIcon from "./assets/card-type-clothes.svg";
 import sceneCardTypeIcon from "./assets/card-type-scene.svg";
 import remoteCardTypeIcon from "./assets/card-type-remote.svg";
+import modBrowserIcon from "./assets/nav-mod.svg";
+import itemBrowserIcon from "./assets/nav-item.svg";
 import itemKindBottom from "./assets/item-kind-bottom.png";
 import itemKindGloves from "./assets/item-kind-gloves.png";
 import itemKindPanties from "./assets/item-kind-panties.png";
@@ -20,6 +27,7 @@ import mapSceneDefaultThumbnail from "./assets/item-kind-map-default.png";
 import studioItemDefaultThumbnail from "./assets/item-kind-studio-default.png";
 import brandLogo from "../build-resources/brand-logo.png";
 import wallpaperDefault from "./assets/wallpaper-default.jpg";
+import startCoverDefault from "./assets/start-launcher-artwork.png";
 import wallpaperDefaultVideo from "./assets/wallpaper-default.mp4";
 
 const views = [
@@ -29,8 +37,7 @@ const views = [
   { id: "mods", icon: "MD", label: "模组" },
   { id: "plugins", icon: "PL", label: "插件" },
   { id: "workbench", icon: "WB", label: "工作台" },
-  { id: "trash", icon: "TR", label: "回收站" },
-  { id: "logs", icon: "LG", label: "日志" }
+  { id: "trash", icon: "TR", label: "回收站" }
 ];
 
 const activeView = ref("start");
@@ -47,7 +54,6 @@ const pageComponents = {
   mods: lazyView(() => import("./components/views/ModsView.vue")),
   plugins: lazyView(() => import("./components/views/PluginsView.vue")),
   workbench: lazyView(() => import("./components/views/WorkbenchView.vue")),
-  logs: lazyView(() => import("./components/views/LogsView.vue")),
   settings: lazyView(() => import("./components/views/SettingsView.vue")),
   trash: lazyView(() => import("./components/views/TrashView.vue"))
 };
@@ -193,32 +199,14 @@ function resetCardLibraryScrollPosition(mode = cardBrowserMode.value) {
   });
 }
 
-const itemViewMode = ref("table");
 const isItemLibraryView = computed(() => activeView.value === "mods" && libraryMode.value === "items");
 const itemKindLevel = ref("categories");
 const itemKindGroup = ref("male");
 const itemKindCategory = ref("");
-const itemTab = ref("详情");
-const modTab = ref("详情");
+const DEFAULT_MOD_TAB = "物品";
+const modTab = ref(DEFAULT_MOD_TAB);
 const cardDetailTab = ref("详情");
 const selectedCards = ref(new Set());
-
-try {
-  const savedItemViewMode = window.localStorage.getItem("star-manager:item-view-mode");
-  if (["table", "compact"].includes(savedItemViewMode)) itemViewMode.value = savedItemViewMode;
-} catch {
-  // The view switch still works for the current session when storage is unavailable.
-}
-
-function setItemViewMode(mode) {
-  if (!["table", "compact"].includes(mode)) return;
-  itemViewMode.value = mode;
-  try {
-    window.localStorage.setItem("star-manager:item-view-mode", mode);
-  } catch {
-    // Ignore storage failures; the in-memory preference remains active.
-  }
-}
 
 const backendStatus = ref("checking");
 const gameDirStatus = ref("未选择");
@@ -239,38 +227,6 @@ const workbenchProjects = ref([]);
 const WORKBENCH_PROFILE_CACHE_KEY = "star-manager.workbench-profile";
 const startupWallpaper = window.desktopApi?.startupWallpaper || {};
 const gamePluginSetup = reactive({ checking: false, status: "未检查", installedCount: 0, error: "" });
-const START_PLUGIN_DEFINITIONS = Object.freeze([
-  {
-    key: "splashScreen",
-    label: "Enable SplashScreen",
-    relativePath: "BepInEx/patchers/BepInEx.SplashScreen/BepInEx.SplashScreen.Patcher.BepInEx5.dll"
-  },
-  {
-    key: "graphicsMod",
-    label: "激活 GraphicsMod",
-    relativePath: "BepInEx/Plugins/Graphics/HS2Graphics.dll"
-  },
-  {
-    key: "dhh",
-    label: "激活 DHH",
-    relativePath: "BepInEx/Plugins/DHH_AI4.dll"
-  },
-  {
-    key: "autosave",
-    label: "启动自动保存",
-    relativePath: "BepInEx/Plugins/HS2_Plugins/HS2_Autosave.dll"
-  },
-  {
-    key: "betterAA",
-    label: "启动更好的抗锯齿",
-    relativePath: "BepInEx/Plugins/HS2_BetterAA.dll"
-  },
-  {
-    key: "povX",
-    label: "Activate PoVX",
-    relativePath: "BepInEx/Plugins/HS2_PovX.dll"
-  }
-]);
 const START_SPECIAL_SETTING_DEFINITIONS = Object.freeze([
   {
     key: "console",
@@ -299,31 +255,59 @@ function resetStartPluginSettings() {
   }));
 }
 
-function pluginPathIdentity(value) {
-  return String(value || "")
-    .replaceAll("\\", "/")
-    .replace(/\.dll\.dl_$/i, ".dll")
-    .replace(/\.disabled$/i, "")
-    .replace(/\.dl_$/i, ".dll")
-    .toLocaleLowerCase();
-}
-
 resetStartPluginSettings();
 
 const managerSettings = reactive({
+  uiFontFamily: startupWallpaper.uiFontFamily || DEFAULT_UI_FONT,
+  uiFontFile: startupWallpaper.uiFontFile || "",
+  uiFontLabel: startupWallpaper.uiFontLabel || "",
   startupView: "start",
   favoriteCardTheme: "gold",
   checkDatabaseChangesOnStartup: true,
+  auxiliaryModDirs: [],
   databaseWorkerCount: 1,
   databaseWorkerLimit: 1,
   databaseLogicalProcessorCount: 1,
+  startCoverPath: "",
   wallpaperPath: String(startupWallpaper.wallpaperPath || "").trim(),
   wallpaperType: ["image", "video"].includes(String(startupWallpaper.wallpaperType || ""))
     ? String(startupWallpaper.wallpaperType)
     : "",
   wallpaperAudioEnabled: startupWallpaper.wallpaperAudioEnabled === true
 });
+const interfaceFontDraft = reactive({
+  uiFontFamily: managerSettings.uiFontFile ? managerSettings.uiFontFamily : DEFAULT_UI_FONT,
+  uiFontFile: managerSettings.uiFontFile,
+  uiFontLabel: managerSettings.uiFontLabel
+});
+const interfaceFontDirty = computed(() => (
+  interfaceFontDraft.uiFontFamily !== managerSettings.uiFontFamily
+  || interfaceFontDraft.uiFontFile !== managerSettings.uiFontFile
+  || interfaceFontDraft.uiFontLabel !== managerSettings.uiFontLabel
+));
 const wallpaperReady = ref(!startupWallpaper.wallpaperPath);
+const interfaceFontBusy = ref(false);
+const interfaceFontNotice = reactive({ type: "", message: "" });
+const auxiliaryModDirectory = reactive({ busy: false, error: "", message: "" });
+applyInterfaceFont(managerSettings).catch(() => {
+  // Loading saved settings below supplies the visible recovery message.
+});
+const startCoverLoadFailed = ref(false);
+const startCoverSource = computed(() => (
+  managerSettings.startCoverPath && !startCoverLoadFailed.value
+    ? wallpaperUrl(managerSettings.startCoverPath)
+    : startCoverDefault
+));
+
+watch(() => managerSettings.startCoverPath, () => {
+  startCoverLoadFailed.value = false;
+});
+
+function handleStartCoverError(event) {
+  if (managerSettings.startCoverPath && event.target.getAttribute("src") === startCoverSource.value) {
+    startCoverLoadFailed.value = true;
+  }
+}
 const wallpaperLoadFailed = ref(false);
 const wallpaperRetryCount = ref(0);
 const wallpaperVideoRef = ref(null);
@@ -334,7 +318,6 @@ const databaseWorkerOptions = computed(() => Array.from(
   (_value, index) => index + 1
 ));
 let rendererReadyNotified = false;
-let removeStartupLogListener = null;
 let backendRetryTimer = 0;
 let backendRetryInFlight = false;
 
@@ -599,7 +582,6 @@ const stats = reactive({
   lastDatabaseBuiltAt: ""
 });
 
-const logs = ref([]);
 const trashEntries = ref([]);
 const trashLoading = ref(false);
 const trashAction = ref("");
@@ -680,7 +662,7 @@ const portablePackageCompress = ref(true);
 const PORTABLE_PACKAGE_TYPES = [
   { key: "face", label: "面部与五官", description: "脸型、眉眼、妆容与面部细节" },
   { key: "hair", label: "发型", description: "前发、后发、侧发与扩展发型" },
-  { key: "body", label: "身体与肌肤", description: "身体肌肤、细节、晒痕与人体彩绘" },
+  { key: "body", label: "身体与肌肤", description: "身体肌肤、细节、晒痕、人体彩绘与解码模组" },
   { key: "clothes", label: "服装", description: "上衣、下装、内衣、袜子与鞋子" },
   { key: "accessory", label: "配饰", description: "头部、脸部、身体与四肢配饰" }
 ];
@@ -719,14 +701,9 @@ const cardDependencyRemote = reactive({
   installingAll: false,
   taskIds: {},
   taskGuids: {},
+  transfers: {},
   progress: {},
   statuses: {},
-  phase: "",
-  phaseProgress: 0,
-  downloadSpeedBps: 0,
-  downloadedBytes: 0,
-  totalBytes: 0,
-  currentFile: "",
   allTaskId: "",
   allProgress: 0,
   allStatus: "",
@@ -804,13 +781,10 @@ const cardProfileEditor = reactive({
 const cardLibrary = reactive({
   checked: false,
   loading: false,
-  loadingMore: false,
   error: "",
   validGameDir: false,
   root: "",
-  total: null,
-  nextOffset: 0,
-  hasMore: false
+  total: null
 });
 const duplicateClothingPrompt = reactive({
   open: false,
@@ -828,44 +802,30 @@ const duplicateClothingPrompt = reactive({
 const clothesLibrary = reactive({
   checked: false,
   loading: false,
-  loadingMore: false,
   detailLoading: false,
   error: "",
   validGameDir: false,
   root: "",
   total: null,
   indexing: false,
-  treeIndexing: false,
-  nextOffset: 0,
-  hasMore: false
+  treeIndexing: false
 });
 const sceneLibrary = reactive({
   checked: false,
   loading: false,
-  loadingMore: false,
   detailLoading: false,
   error: "",
   validGameDir: false,
   root: "",
-  total: null,
-  nextOffset: 0,
-  hasMore: false
+  total: null
 });
 
 // Keep each incremental response bounded. The compact item view virtualizes its
 // DOM window, so this controls request/JSON work rather than rendered nodes.
 const ITEM_PAGE_SIZE = 256;
 const ITEM_LOCATE_CONTEXT_PAGES = 2;
-// The grid is image-first. LazyThumbnail still requests only rows near the
-// viewport; card payload parsing happens only when a user opens a detail view.
-const CHARACTER_CARD_PAGE_SIZE = 96;
-// The library listing is backed by the lightweight SQLite card index, so it
-// loads the complete lightweight row set in one request. Ordinary directory
-// browsing remains paged because it is not guaranteed to use that index.
-const CLOTHES_CARD_PAGE_SIZE = 96;
-const SCENE_CARD_PAGE_SIZE = 96;
 const MOD_PAGE_SIZE = 200;
-const UNKNOWN_AUTHOR_LABEL = "未知作者";
+const MISSING_AUTHOR_LABEL = "未填写作者";
 const POSE_ITEM_KIND_CODES = new Set(["500", "501"]);
 const MAP_SCENE_KIND = "__map_scene__";
 const GAME_MAP_SCENE_KIND = "__game_map_scene__";
@@ -1225,12 +1185,6 @@ const itemBodyPrompt = reactive({ open: false, item: null, bodyPartNo: 0, busy: 
 const itemMapPrompt = reactive({ open: false, item: null, busy: false, error: "" });
 const assemblyMode = ref(false);
 const assemblyUiActive = computed(() => assemblyMode.value && isItemLibraryView.value);
-watch([isItemLibraryView, assemblyMode], () => {
-  if (!isItemLibraryView.value || assemblyMode.value) {
-    itemKindLevel.value = "categories";
-    itemKindCategory.value = "";
-  }
-});
 const assemblyTargetSlot = reactive({
   active: false,
   groupKey: "",
@@ -1413,12 +1367,14 @@ const workbenchTemplateSelection = reactive({
 });
 const modBulkMode = ref(false);
 const selectedModIds = ref(new Set());
+const modSelectionAnchorId = ref(null);
 const modAuthorFilterOpen = ref(false);
 const itemAuthorFilterOpen = ref(false);
 const selectedModItems = ref([]);
 const selectedModItemsLoading = ref(false);
 const selectedModItemsError = ref("");
 let selectedModItemsRequestSeq = 0;
+const selectedModUncensors = ref(null);
 const selectedModUnity3dDependencies = ref([]);
 const selectedModUnity3dDependenciesLoading = ref(false);
 const selectedModUnity3dDependenciesError = ref("");
@@ -1431,8 +1387,21 @@ const itemFilterAuthors = ref([]);
 const itemFilterKinds = ref([]);
 const modFilters = reactive({
   author: "",
-  status: ""
+  authorMissing: false,
+  status: "",
+  type: "",
+  sortBy: "guid",
+  sortOrder: "asc"
 });
+const modSortFields = [
+  { value: "name", label: "名称" },
+  { value: "scanned", label: "修改日期" },
+  { value: "author", label: "作者" },
+  { value: "created_at", label: "入库时间", more: true },
+  { value: "item_count", label: "物品数", more: true },
+  { value: "guid", label: "包标识", more: true },
+  { value: "file_size", label: "文件大小", more: true }
+];
 const dependencyUsageFilter = ref("");
 const dependencyUsageOptions = [
   { value: "used", label: "已使用" },
@@ -1443,13 +1412,63 @@ const itemFilters = reactive({
   search: "",
   kind: "",
   author: "",
+  authorMissing: false,
   status: "",
   source: ""
 });
+const ITEM_KIND_NAV_STORAGE_KEY = "star-manager.item-kind-navigation";
+
+function restoreItemKindNavigation() {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(ITEM_KIND_NAV_STORAGE_KEY) || "null");
+    if (!saved || typeof saved !== "object") return;
+
+    const group = TOPBAR_KIND_GROUPS.find((entry) => entry.key === saved.group);
+    const category = group?.categories.find((entry) => entry.key === saved.category);
+    const kind = String(saved.kind || "");
+    itemKindGroup.value = group?.key || "male";
+    itemKindCategory.value = category?.key || "";
+    itemKindLevel.value = saved.level === "children" && category?.kinds.length > 1
+      ? "children"
+      : "categories";
+    itemFilters.kind = kind && Object.prototype.hasOwnProperty.call(ITEM_KIND_LABELS, kind)
+      ? kind
+      : "";
+  } catch {
+    // Ignore unavailable or invalid local UI state and use the defaults.
+  }
+}
+
+function persistItemKindNavigation() {
+  try {
+    window.localStorage.setItem(ITEM_KIND_NAV_STORAGE_KEY, JSON.stringify({
+      level: itemKindLevel.value,
+      group: itemKindGroup.value,
+      category: itemKindCategory.value,
+      kind: itemFilters.kind
+    }));
+  } catch {
+    // The current session remains usable when renderer storage is unavailable.
+  }
+}
+
+restoreItemKindNavigation();
+watch([itemKindLevel, itemKindGroup, itemKindCategory, () => itemFilters.kind], persistItemKindNavigation, { flush: "sync" });
+
 const itemNavigationZipmodId = ref(0);
 let itemFilterTimer = null;
 let modFilterTimer = null;
 let itemRowsRequestSeq = 0;
+let itemResetPromise = null;
+let itemResetPromiseSeq = 0;
+let itemRowsStale = false;
+const itemLoadedPages = new Set();
+const itemPageRequests = new Map();
+let itemPrefetchEpoch = 0;
+let itemPrefetchTimer = null;
+let itemRequestSerial = 0;
+let itemViewportPages = null;
+const itemRequestSession = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const repairingUnity3dPath = ref("");
 const repairingThumbnailItemId = ref(null);
 const openingUnity3dItemId = ref(null);
@@ -1590,6 +1609,7 @@ const importResultPrompt = reactive({
   open: false,
   task: null
 });
+const storeZipmodsPrompt = reactive({ open: false, sourceDir: "", error: "" });
 const thumbnailToolsPrompt = reactive({
   open: false,
   targetDir: "",
@@ -1608,12 +1628,17 @@ const itemDatabase = reactive({
   pageOffset: 0,
   limit: ITEM_PAGE_SIZE,
   total: 0,
+  loadedCount: 0,
+  prefetching: false,
   hasMore: false
 });
 
 const modDatabase = reactive({
   checked: false,
   exists: false,
+  databaseVersion: "",
+  builderVersion: "",
+  requiresFullRebuild: false,
   loading: false,
   loadingMore: false,
   error: "",
@@ -1900,15 +1925,23 @@ const importResultGroups = computed(() => {
     }
   ].filter((group) => group.count > 0);
 });
-const zipmodAuthorOptions = computed(() => ["", ...zipmodAuthors.value, UNKNOWN_AUTHOR_LABEL]);
+function authorFilterOptions(authors) {
+  return [
+    ...["", ...authors].map((author) => ({
+      author,
+      missing: false,
+      label: author === MISSING_AUTHOR_LABEL ? `${author}（作者名）` : author || "全部作者",
+      key: `author:${author}`
+    })),
+    { author: MISSING_AUTHOR_LABEL, missing: true, label: MISSING_AUTHOR_LABEL, key: "missing" }
+  ];
+}
+const zipmodAuthorOptions = computed(() => authorFilterOptions(zipmodAuthors.value));
 const filteredZipmodAuthorOptions = computed(() => {
-  const query = String(modFilters.author || "").trim().toLowerCase();
+  const query = modFilters.authorMissing ? "" : String(modFilters.author || "").trim().toLowerCase();
   const options = zipmodAuthorOptions.value;
   if (!query) return options;
-  return options.filter((author) => {
-    const label = author || "All authors";
-    return label.toLowerCase().includes(query);
-  });
+  return options.filter((option) => option.label.toLowerCase().includes(query));
 });
 const bulkAuthorSuggestions = computed(() => {
   const query = String(bulkAuthorPrompt.value || "").trim().toLowerCase();
@@ -1926,15 +1959,12 @@ const manifestAuthorSuggestions = computed(() => {
     : options;
   return matched.slice(0, 40);
 });
-const itemAuthorOptions = computed(() => ["", ...itemFilterAuthors.value, UNKNOWN_AUTHOR_LABEL]);
+const itemAuthorOptions = computed(() => authorFilterOptions(itemFilterAuthors.value));
 const filteredItemAuthorOptions = computed(() => {
-  const query = String(itemFilters.author || "").trim().toLowerCase();
+  const query = itemFilters.authorMissing ? "" : String(itemFilters.author || "").trim().toLowerCase();
   const options = itemAuthorOptions.value;
   if (!query) return options;
-  return options.filter((author) => {
-    const label = author || "全部作者";
-    return label.toLowerCase().includes(query);
-  });
+  return options.filter((option) => option.label.toLowerCase().includes(query));
 });
 const itemKindOptions = computed(() => {
   const genderOrder = { male: 0, female: 1, neutral: 2 };
@@ -2038,11 +2068,12 @@ const selectedModDiagnosticGroups = computed(() => {
     ...issue,
     badgeStatus: diagnosticIssueBadgeStatus(issue),
     title: unity3dIssueTitle(issue),
-    summary: unity3dIssueSummary(issue)
+    summary: unity3dIssueSummary(issue),
+    referenceUsage: issue.reference_fields?.map((field) => unity3dReferenceLabels[field] || field).join(" / ")
   }));
 });
 const selectedModDiagnosticSummary = computed(() => {
-  if (selectedModDiagnosticGroups.value.length === 0) return "?";
+  if (selectedModDiagnosticGroups.value.length === 0) return "无";
   const [first] = selectedModDiagnosticGroups.value;
   return selectedModDiagnosticGroups.value.length === 1
     ? first.summary
@@ -2459,91 +2490,37 @@ async function selectClothesFolder(relativePath = "") {
   clothesCards.value = [];
   clothesLibrary.total = selectedClothesFolderRow.value?.count ?? null;
   clothesLibrary.indexing = false;
-  clothesLibrary.nextOffset = 0;
-  clothesLibrary.hasMore = false;
-  clothesLibrary.loadingMore = false;
+  await loadClothesFolderRows(requestId);
+}
+
+async function loadClothesFolderRows(requestId) {
   if (!backendReady.value || !paths.gameDir || !clothesLibrary.validGameDir) return;
 
   clothesLibrary.loading = true;
   clothesLibrary.error = "";
   try {
     const result = await window.desktopApi?.backendRequest?.(
-      `/library/clothes?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedClothesFolder.value)}&offset=0&limit=${CLOTHES_CARD_PAGE_SIZE}`
+      `/library/clothes?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedClothesFolder.value)}`
     );
     if (requestId !== clothesListRequestId) return;
     if (!result?.ok) throw new Error(result?.error || "服装卡列表读取失败");
     clothesCards.value = mapClothesCardRows(result.cards);
-    if (result.total != null) {
-      clothesLibrary.total = Number(result.total);
-    }
+    if (result.total != null) clothesLibrary.total = Number(result.total);
     clothesLibrary.indexing = Boolean(result.indexing);
-    clothesLibrary.nextOffset = clothesCards.value.length;
-    clothesLibrary.hasMore = Boolean(result.has_more);
-    if (clothesLibrary.indexing && clothesCards.value.length < CLOTHES_CARD_PAGE_SIZE) {
-      scheduleClothesIndexRetry(requestId);
+    if (clothesLibrary.indexing) {
+      clothesIndexRetryTimer = window.setTimeout(() => {
+        clothesIndexRetryTimer = 0;
+        if (requestId === clothesListRequestId) void loadClothesFolderRows(requestId);
+      }, 280);
     }
   } catch (error) {
     if (requestId !== clothesListRequestId) return;
     clothesLibrary.error = error.message;
-    clothesCards.value = [];
+    clothesLibrary.indexing = false;
     log(`[Clothes Cards Error] ${error.message}`);
   } finally {
     if (requestId === clothesListRequestId) clothesLibrary.loading = false;
   }
-}
-
-function scheduleClothesIndexRetry(requestId) {
-  window.clearTimeout(clothesIndexRetryTimer);
-  clothesIndexRetryTimer = window.setTimeout(() => {
-    clothesIndexRetryTimer = 0;
-    if (requestId !== clothesListRequestId || !clothesLibrary.indexing) return;
-    void loadMoreClothesCards();
-  }, 280);
-}
-
-async function loadMoreClothesCards() {
-  if (
-    clothesLibrary.loading
-    || clothesLibrary.loadingMore
-    || !clothesLibrary.hasMore
-    || !backendReady.value
-    || !paths.gameDir
-    || !clothesLibrary.validGameDir
-  ) return;
-
-  const requestId = clothesListRequestId;
-  const offset = clothesLibrary.nextOffset || clothesCards.value.length;
-  clothesLibrary.loadingMore = true;
-  try {
-    const result = await window.desktopApi?.backendRequest?.(
-      `/library/clothes?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedClothesFolder.value)}&offset=${offset}&limit=${CLOTHES_CARD_PAGE_SIZE}`
-    );
-    if (requestId !== clothesListRequestId) return;
-    if (!result?.ok) throw new Error(result?.error || "更多服装卡读取失败");
-    const nextCards = mapClothesCardRows(result.cards);
-    clothesCards.value = [...clothesCards.value, ...nextCards];
-    if (result.total != null) {
-      clothesLibrary.total = Number(result.total);
-    }
-    clothesLibrary.indexing = Boolean(result.indexing);
-    clothesLibrary.nextOffset = offset + nextCards.length;
-    clothesLibrary.hasMore = Boolean(result.has_more);
-    if (clothesLibrary.indexing && nextCards.length < CLOTHES_CARD_PAGE_SIZE) {
-      scheduleClothesIndexRetry(requestId);
-    }
-  } catch (error) {
-    if (requestId !== clothesListRequestId) return;
-    clothesLibrary.error = error.message;
-    log(`[Clothes Cards Error] ${error.message}`);
-  } finally {
-    if (requestId === clothesListRequestId) clothesLibrary.loadingMore = false;
-  }
-}
-
-function handleClothesCardGridScroll(event) {
-  const element = event?.currentTarget;
-  if (!element || element.scrollHeight - element.scrollTop - element.clientHeight > 900) return;
-  void loadMoreClothesCards();
 }
 
 async function loadClothesTree({ force = false } = {}) {
@@ -2677,23 +2654,18 @@ async function selectSceneFolder(relativePath = "") {
   sceneDetailTab.value = "详情";
   sceneCards.value = [];
   sceneLibrary.total = selectedSceneFolderRow.value?.count ?? null;
-  sceneLibrary.nextOffset = 0;
-  sceneLibrary.hasMore = false;
-  sceneLibrary.loadingMore = false;
   if (!backendReady.value || !paths.gameDir || !sceneLibrary.validGameDir) return;
 
   sceneLibrary.loading = true;
   sceneLibrary.error = "";
   try {
     const result = await window.desktopApi?.backendRequest?.(
-      `/library/scene?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedSceneFolder.value)}&offset=0&limit=${SCENE_CARD_PAGE_SIZE}`
+      `/library/scene?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedSceneFolder.value)}`
     );
     if (requestId !== sceneListRequestId) return;
     if (!result?.ok) throw new Error(result?.error || "场景卡列表读取失败");
     sceneCards.value = mapSceneCardRows(result.cards);
     if (result.total != null) sceneLibrary.total = Number(result.total);
-    sceneLibrary.nextOffset = sceneCards.value.length;
-    sceneLibrary.hasMore = Boolean(result.has_more);
   } catch (error) {
     if (requestId !== sceneListRequestId) return;
     sceneLibrary.error = error.message;
@@ -2702,45 +2674,6 @@ async function selectSceneFolder(relativePath = "") {
   } finally {
     if (requestId === sceneListRequestId) sceneLibrary.loading = false;
   }
-}
-
-async function loadMoreSceneCards() {
-  if (
-    sceneLibrary.loading
-    || sceneLibrary.loadingMore
-    || !sceneLibrary.hasMore
-    || !backendReady.value
-    || !paths.gameDir
-    || !sceneLibrary.validGameDir
-  ) return;
-
-  const requestId = sceneListRequestId;
-  const offset = sceneLibrary.nextOffset || sceneCards.value.length;
-  sceneLibrary.loadingMore = true;
-  try {
-    const result = await window.desktopApi?.backendRequest?.(
-      `/library/scene?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedSceneFolder.value)}&offset=${offset}&limit=${SCENE_CARD_PAGE_SIZE}`
-    );
-    if (requestId !== sceneListRequestId) return;
-    if (!result?.ok) throw new Error(result?.error || "更多场景卡读取失败");
-    const nextCards = mapSceneCardRows(result.cards);
-    sceneCards.value = [...sceneCards.value, ...nextCards];
-    if (result.total != null) sceneLibrary.total = Number(result.total);
-    sceneLibrary.nextOffset = offset + nextCards.length;
-    sceneLibrary.hasMore = Boolean(result.has_more);
-  } catch (error) {
-    if (requestId !== sceneListRequestId) return;
-    sceneLibrary.error = error.message;
-    log(`[Scene Cards Error] ${error.message}`);
-  } finally {
-    if (requestId === sceneListRequestId) sceneLibrary.loadingMore = false;
-  }
-}
-
-function handleSceneCardGridScroll(event) {
-  const element = event?.currentTarget;
-  if (!element || element.scrollHeight - element.scrollTop - element.clientHeight > 900) return;
-  void loadMoreSceneCards();
 }
 
 async function loadSceneTree({ force = false } = {}) {
@@ -2923,19 +2856,8 @@ function diagnosticIssueBadgeStatus(issue) {
   return "thumb";
 }
 
-function timestampLogMessage(message) {
-  const now = new Date();
-  const timestamp = new Intl.DateTimeFormat("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  }).format(now);
-  return `[${timestamp}] ${message}`;
-}
-
 function log(message) {
-  logs.value = [...logs.value, timestampLogMessage(message)];
+  console.log(message);
 }
 
 function formatDurationMs(durationMs) {
@@ -2994,10 +2916,28 @@ function taskTimingRows(task) {
 }
 
 function taskResultRows(task) {
+  if (task?.task_type === "repack_zipmods_to_store") {
+    const data = task.data || {};
+    return [
+      ["扫描 zipmod", data.scanned_count],
+      ["需要转换", data.convertible_count],
+      ["已处理", data.processed_count],
+      ["转换为仅储存", data.converted_count],
+      ["原已是仅储存", data.unchanged_count],
+      ["失败", data.failure_count],
+      ["转换前总大小", data.total_size_before, "bytes"],
+      ["转换后总大小", data.total_size_after, "bytes"],
+      ["总大小变化", data.total_size_delta, "byte-change"]
+    ].filter(([, value]) => value !== undefined && value !== null);
+  }
   if (task?.task_type === "bulk_repack_zipmods_unity3d_lzma") {
     const data = task.data || {};
     return [
-      ["重压缩模组", data.repaired_count],
+      ["完整修复模组", data.repaired_count],
+      ["部分完成模组", data.partial_count],
+      ["恢复索引模组", data.recovered_count],
+      ["待恢复索引", data.recovery_pending_count],
+      ["未处理 Unity3D 文件", data.member_skipped_count],
       ["重压缩 Unity3D 文件", data.repacked_file_count],
       ["跳过模组", data.skipped_count],
       ["失败", data.failure_count],
@@ -3085,6 +3025,8 @@ async function measureStep(label, action, { logStart = false } = {}) {
 }
 
 function taskStatusLabel(task) {
+  if (task.status === "completed" && task.task_type === "repack_zipmods_to_store" && task.data?.status === "partial") return "部分完成";
+  if (task.status === "completed" && task.task_type === "bulk_repack_zipmods_unity3d_lzma" && task.data?.status === "partial") return "部分完成";
   if (task.status === "completed") return "Done";
   if (task.status === "cancelled") return "已取消";
   if (task.status === "failed") return "Error";
@@ -3092,6 +3034,8 @@ function taskStatusLabel(task) {
 }
 
 function taskStatusClass(task) {
+  if (task.status === "completed" && task.task_type === "repack_zipmods_to_store" && task.data?.status === "partial") return "warn";
+  if (task.status === "completed" && task.task_type === "bulk_repack_zipmods_unity3d_lzma" && task.data?.status === "partial") return "warn";
   if (task.status === "completed") return "ok";
   if (task.status === "cancelled") return "danger";
   if (task.status === "failed") return "danger";
@@ -3139,6 +3083,15 @@ function databaseTaskHint(task) {
 }
 
 function taskSummary(task) {
+  if (task.task_type === "repack_zipmods_to_store") {
+    const delta = Number(task.data?.total_size_delta);
+    const converted = task.data?.converted_count ?? 0;
+    const convertible = task.data?.convertible_count ?? 0;
+    const sizeSummary = Number.isFinite(delta)
+      ? `，总大小${delta < 0 ? "减少" : delta > 0 ? "增加" : "无变化"}${delta === 0 ? "" : ` ${formatBytes(Math.abs(delta))}`}`
+      : "";
+    return `已转换 ${converted}/${convertible} 个，已跳过 ${task.data?.unchanged_count ?? 0} 个，失败 ${task.data?.failure_count ?? 0} 个${sizeSummary}`;
+  }
   if (task.task_type === "export_character_dependency_package") {
     const archive = task.data?.compressed ? "ZIP 包" : "文件夹";
     return `${archive}已生成，包含 ${task.data?.exported_zipmod_count ?? 0} 个 zipmod`;
@@ -3175,7 +3128,7 @@ function taskSummary(task) {
     const sizeSummary = Number.isFinite(delta)
       ? `，总大小${delta < 0 ? "减少" : delta > 0 ? "增加" : "无变化"}${delta === 0 ? "" : ` ${formatBytes(Math.abs(delta))}`}`
       : "";
-    return `已重压缩 ${task.data?.repaired_count ?? 0} 个，跳过 ${task.data?.skipped_count ?? 0} 个${sizeSummary}`;
+    return `完整修复 ${task.data?.repaired_count ?? 0} 个，部分完成 ${task.data?.partial_count ?? 0} 个，跳过 ${task.data?.skipped_count ?? 0} 个，失败 ${task.data?.failure_count ?? 0} 个${task.data?.recovery_pending_count ? `，待恢复索引 ${task.data.recovery_pending_count} 个` : ""}${sizeSummary}`;
   }
   if (task.task_type === "bulk_cleanup_duplicate_zipmods") {
     return `已清理 ${task.data?.cleaned_duplicate_count ?? 0} 个重复文件，跳过 ${task.data?.skipped_count ?? 0} 个`;
@@ -3194,6 +3147,9 @@ function taskSummary(task) {
   }
   if (task.task_type === "bulk_apply_item_thumbnail") {
     return `已导入 ${task.data?.imported_count ?? 0} 个`;
+  }
+  if (task.task_type === "complete_studio_thumbnails") {
+    return `补全 ${task.data?.completed_count ?? 0} 个，已有 ${task.data?.existing_count ?? 0} 个，未找到 ${task.data?.missing_count ?? 0} 个，歧义 ${task.data?.ambiguous_count ?? 0} 个，跳过 ${task.data?.skipped_count ?? 0} 个，失败 ${task.data?.failure_count ?? 0} 个，归档读取失败 ${task.data?.archive_failure_count ?? 0} 个`;
   }
   if (task.task_type === "check_game_dir") {
     if (typeof task.data?.is_valid !== "boolean") return "检查中";
@@ -3559,9 +3515,6 @@ async function selectCardFolder(relativePath = "") {
   cardBulkMode.value = false;
   cards.value = [];
   cardLibrary.total = null;
-  cardLibrary.nextOffset = 0;
-  cardLibrary.hasMore = false;
-  cardLibrary.loadingMore = false;
   const startedAt = performance.now();
 
   if (!backendReady.value || !paths.gameDir) return;
@@ -3579,11 +3532,8 @@ async function selectCardFolder(relativePath = "") {
   cardLibrary.error = "";
 
   try {
-    const pageQuery = libraryScope
-      ? "offset=0"
-      : `offset=0&limit=${CHARACTER_CARD_PAGE_SIZE}`;
     const result = await window.desktopApi?.backendRequest?.(
-      `/library/cards?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedCardFolder.value)}&scope=${libraryScope ? "library" : "directory"}&${pageQuery}`
+      `/library/cards?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedCardFolder.value)}&scope=${libraryScope ? "library" : "directory"}`
     );
     if (requestId !== cardListRequestId) return;
     if (!result?.ok) {
@@ -3601,8 +3551,6 @@ async function selectCardFolder(relativePath = "") {
     cardLibrary.validGameDir = true;
     cards.value = mapCharacterCardRows(result.cards);
     cardLibrary.total = result.total == null ? null : Number(result.total);
-    cardLibrary.nextOffset = cards.value.length;
-    cardLibrary.hasMore = Boolean(result.has_more);
     if (result.timings) {
       log(`[Cards List Timing] ${JSON.stringify(result.timings)}`);
     }
@@ -3624,50 +3572,6 @@ async function selectCardFolder(relativePath = "") {
   } finally {
     if (requestId === cardListRequestId) cardLibrary.loading = false;
   }
-}
-
-async function loadMoreCharacterCards() {
-  if (
-    cardTagFilter.scope === "library"
-    || cardLibrary.loading
-    || cardLibrary.loadingMore
-    || !cardLibrary.hasMore
-    || !backendReady.value
-    || !paths.gameDir
-    || !cardLibrary.validGameDir
-  ) return;
-
-  const requestId = cardListRequestId;
-  const offset = cardLibrary.nextOffset || cards.value.length;
-  const libraryScope = cardTagFilter.scope === "library";
-  cardLibrary.loadingMore = true;
-  try {
-    const result = await window.desktopApi?.backendRequest?.(
-      `/library/cards?game_dir=${encodeQuery(paths.gameDir)}&path=${encodeQuery(selectedCardFolder.value)}&scope=${libraryScope ? "library" : "directory"}&tag=${encodeQuery(libraryScope && cardDependencyFilter.value.startsWith("tag:") ? cardDependencyFilter.value.slice(4) : "")}&offset=${offset}&limit=${CHARACTER_CARD_PAGE_SIZE}`
-    );
-    if (requestId !== cardListRequestId) return;
-    if (!result?.ok) throw new Error(result?.error || "更多人物卡读取失败");
-    const nextCards = mapCharacterCardRows(result.cards);
-    cards.value = [...cards.value, ...nextCards];
-    cardLibrary.total = result.total == null ? cardLibrary.total : Number(result.total);
-    cardLibrary.nextOffset = offset + nextCards.length;
-    cardLibrary.hasMore = Boolean(result.has_more);
-    if (result.timings) {
-      log(`[Cards List Timing] ${JSON.stringify(result.timings)}`);
-    }
-  } catch (error) {
-    if (requestId !== cardListRequestId) return;
-    cardLibrary.error = error.message;
-    log(`[Cards Error] ${error.message}`);
-  } finally {
-    if (requestId === cardListRequestId) cardLibrary.loadingMore = false;
-  }
-}
-
-function handleCharacterCardGridScroll(event) {
-  const element = event?.currentTarget;
-  if (!element || element.scrollHeight - element.scrollTop - element.clientHeight > 900) return;
-  void loadMoreCharacterCards();
 }
 
 function rebuildCharacterCardDatabase(cardChanges = null) {
@@ -3752,16 +3656,19 @@ async function refreshCurrentCardFolder() {
 function setLibraryMode(mode) {
   const previousMode = libraryMode.value;
   libraryMode.value = mode;
+  // Keep each browser's detail tab when switching modes or re-entering a page.
   if (mode === "items") {
     if (previousMode !== "items") itemNavigationZipmodId.value = 0;
     exitModBulkMode();
-    itemTab.value = "详情";
     ensureItemDatabaseLoaded();
     return;
   }
   itemNavigationZipmodId.value = 0;
-  modTab.value = "详情";
   ensureModDatabaseLoaded();
+}
+
+function invalidateItemBrowserRows() {
+  itemRowsStale = true;
 }
 
 function isPoseItemKind(kind) {
@@ -3772,7 +3679,7 @@ const NO_MODEL_PREVIEW_KIND_CODES = new Set(
   TOPBAR_KIND_GROUPS.flatMap((group) =>
     group.categories
       .filter((category) => ["face", "body", "pose", "pattern"].includes(category.key))
-      .flatMap((category) => category.kinds.map((kind) => String(kind)))
+      .flatMap((category) => category.kinds.map(String).filter((kind) => kind !== "501"))
   )
 );
 
@@ -3780,10 +3687,19 @@ function itemKindCode(item) {
   return String(item?.kindCode || item?.raw?.kind || "").trim();
 }
 
+function isPoseModItem(item) {
+  return Boolean(item && !item.isBuiltin && isPoseItemKind(itemKindCode(item)));
+}
+
 function itemSupportsModelPreview(item) {
   if (!item) return false;
   if (isMapSceneItem(item)) return true;
-  return !NO_MODEL_PREVIEW_KIND_CODES.has(itemKindCode(item));
+  if (NO_MODEL_PREVIEW_KIND_CODES.has(itemKindCode(item))) return false;
+  if (!item.isBuiltin) return true;
+  const resource = item.raw;
+  const asset = String(resource?.main_data || "").trim();
+  return resource?.resource_status === "in_game" && /\.unity3d$/i.test(String(resource.main_ab || "").trim())
+    && asset !== "" && asset !== "0";
 }
 
 function itemFallbackThumbnailUrl(kind, itemDomain = "") {
@@ -3840,9 +3756,7 @@ function mapModItemRow(row) {
   const sourceType = String(row.source_type || "mod").trim() || "mod";
   const isBuiltin = sourceType === "builtin";
   const itemDomain = String(row.item_domain || (isBuiltin ? "builtin" : "mod")).trim() || "mod";
-  const thumbnailUrl = itemDomain === "studio"
-    ? itemFallbackThumbnailUrl(row.kind, itemDomain)
-    : backendAssetUrl(row.thumbnail_url) || itemFallbackThumbnailUrl(row.kind, itemDomain);
+  const thumbnailUrl = backendAssetUrl(row.thumbnail_url) || itemFallbackThumbnailUrl(row.kind, itemDomain);
   return {
     id: isBuiltin ? `builtin:${row.id}` : row.id,
     dbId: row.id,
@@ -3867,7 +3781,8 @@ function currentErrorItemFilterPayload() {
   return {
     search: String(itemFilters.search || "").trim(),
     kind: String(itemFilters.kind || ""),
-    author: String(itemFilters.author || ""),
+    author: itemFilters.authorMissing ? "" : String(itemFilters.author || ""),
+    author_missing: itemFilters.authorMissing ? "1" : "0",
     status: "error",
     usage: String(dependencyUsageFilter.value || ""),
     source: "mod"
@@ -3893,7 +3808,7 @@ function normalizeZipmodStatus(row) {
   const duplicateZipmodCount = Number(row?.duplicate_zipmod_count || 0);
   const thumbnailIssueCount = Number(row?.thumbnail_issue_count || 0);
   const author = String(row?.author || "").trim();
-  const missingAuthor = !author || author === UNKNOWN_AUTHOR_LABEL;
+  const missingAuthor = row?.author_missing ?? !author;
   const itemCount = Number(row?.item_count || 0);
   const fileSize = Number(row?.file_size || 0);
   const hasLargeUncompressedAverage =
@@ -3985,8 +3900,15 @@ async function loadItemFilters() {
 
 async function applyModFilters() {
   if (libraryMode.value !== "mods") return;
+  modSelectionAnchorId.value = null;
   await ensureModDatabaseLoaded();
   await loadModRows({ reset: true });
+}
+
+function setModSort(sortBy, sortOrder = modFilters.sortOrder) {
+  modFilters.sortBy = sortBy;
+  modFilters.sortOrder = sortOrder;
+  void applyModFilters();
 }
 
 async function applyItemFilters() {
@@ -3994,10 +3916,17 @@ async function applyItemFilters() {
   // Manual filtering leaves the one-mod navigation context. Subsequent
   // searches should use the normal item-browser scope.
   itemNavigationZipmodId.value = 0;
+  itemRowsRequestSeq += 1;
+  itemPrefetchEpoch += 1;
+  itemLoadedPages.clear();
+  cancelAllItemPageRequests();
   itemRows.value = [];
   selectedItem.value = null;
   itemDatabase.offset = 0;
   itemDatabase.pageOffset = 0;
+  itemDatabase.total = 0;
+  itemDatabase.loadedCount = 0;
+  itemDatabase.prefetching = false;
   itemDatabase.hasMore = false;
   itemDatabase.loadingPrevious = false;
   const exists = await checkModDatabase();
@@ -4035,8 +3964,10 @@ function scheduleModAuthorFilter() {
   }, 220);
 }
 
-function selectModAuthorFilter(author) {
-  modFilters.author = author;
+function selectModAuthorFilter(option) {
+  window.clearTimeout(modFilterTimer);
+  modFilters.author = option.author;
+  modFilters.authorMissing = option.missing;
   modAuthorFilterOpen.value = false;
   applyModFilters();
 }
@@ -4047,8 +3978,10 @@ function closeModAuthorFilterSoon() {
   }, 120);
 }
 
-function selectItemAuthorFilter(author) {
-  itemFilters.author = author;
+function selectItemAuthorFilter(option) {
+  window.clearTimeout(itemFilterTimer);
+  itemFilters.author = option.author;
+  itemFilters.authorMissing = option.missing;
   itemAuthorFilterOpen.value = false;
   applyItemFilters();
 }
@@ -4061,11 +3994,15 @@ function resetItemBrowserNavigationFilters(search = "", zipmodId = 0) {
   window.clearTimeout(itemFilterTimer);
   itemFilterTimer = null;
   itemRowsRequestSeq += 1;
+  itemPrefetchEpoch += 1;
+  itemLoadedPages.clear();
+  cancelAllItemPageRequests();
   itemNavigationZipmodId.value = Number(zipmodId) > 0 ? Number(zipmodId) : 0;
   itemAuthorFilterOpen.value = false;
   itemFilters.search = String(search || "");
   itemFilters.kind = "";
   itemFilters.author = "";
+  itemFilters.authorMissing = false;
   itemFilters.status = "";
   itemFilters.source = "mod";
   dependencyUsageFilter.value = "";
@@ -4074,6 +4011,8 @@ function resetItemBrowserNavigationFilters(search = "", zipmodId = 0) {
   itemDatabase.offset = 0;
   itemDatabase.pageOffset = 0;
   itemDatabase.total = 0;
+  itemDatabase.loadedCount = 0;
+  itemDatabase.prefetching = false;
   itemDatabase.hasMore = false;
   itemDatabase.loading = false;
   itemDatabase.loadingMore = false;
@@ -4090,7 +4029,6 @@ function closeItemAuthorFilterSoon() {
 function selectItem(row) {
   selectedItem.value = row;
   if (row?.isBuiltin) {
-    itemTab.value = "详情";
     itemGameNotice.type = "";
     itemGameNotice.message = "";
   }
@@ -4127,7 +4065,8 @@ function buildItemRowsQuery({ offset = 0, limit = itemDatabase.limit, includeTot
     query.set("zipmod_id", String(itemNavigationZipmodId.value));
   }
   if (itemFilters.kind) query.set("kind", itemFilters.kind);
-  if (itemFilters.author) query.set("author", itemFilters.author);
+  if (itemFilters.authorMissing) query.set("author_missing", "1");
+  else if (itemFilters.author) query.set("author", itemFilters.author);
   if (itemFilters.status) query.set("status", itemFilters.status);
   if (dependencyUsageFilter.value) query.set("usage", dependencyUsageFilter.value);
   query.set("source", itemFilters.source || "all");
@@ -4141,6 +4080,192 @@ function buildItemRowsQuery({ offset = 0, limit = itemDatabase.limit, includeTot
     query.set("locate_local_slot", lookup.localSlot);
   }
   return query;
+}
+
+function itemPageOffset(value) {
+  const parsed = Math.max(0, Number(value) || 0);
+  return Math.floor(parsed / itemDatabase.limit) * itemDatabase.limit;
+}
+
+function nextUnloadedItemPage() {
+  const total = Math.max(0, Number(itemDatabase.total) || 0);
+  if (itemViewportPages) {
+    const { first, last } = itemViewportPages;
+    for (const offset of [last + itemDatabase.limit, first - itemDatabase.limit]) {
+      if (offset >= 0 && offset < total && !itemLoadedPages.has(offset)) return offset;
+    }
+  }
+  for (let offset = 0; offset < total; offset += itemDatabase.limit) {
+    if (!itemLoadedPages.has(offset)) return offset;
+  }
+  return null;
+}
+
+function cancelItemPageRequest(offset, request) {
+  request.cancelled = true;
+  window.desktopApi?.cancelBackendRequest?.(request.id);
+  if (itemPageRequests.get(offset) === request) itemPageRequests.delete(offset);
+}
+
+function stopItemPrefetch() {
+  itemPrefetchEpoch += 1;
+  window.clearTimeout(itemPrefetchTimer);
+  itemPrefetchTimer = null;
+  itemDatabase.prefetching = false;
+}
+
+function cancelAllItemPageRequests() {
+  stopItemPrefetch();
+  for (const [offset, request] of itemPageRequests) cancelItemPageRequest(offset, request);
+  itemViewportPages = null;
+  // Returning before an aborted first page settles must be able to start a
+  // fresh first page; do not leave the old reset promise acting as a lock.
+  itemResetPromise = null;
+  itemDatabase.loading = false;
+  itemDatabase.loadingMore = false;
+}
+
+function scheduleItemPrefetch(epoch = itemRowsRequestSeq) {
+  window.clearTimeout(itemPrefetchTimer);
+  if (activeView.value !== "mods" || libraryMode.value !== "items") return;
+  itemPrefetchTimer = window.setTimeout(() => {
+    itemPrefetchTimer = null;
+    if (epoch !== itemRowsRequestSeq) return;
+    // An adjacent request may survive a scroll. Wait for it to settle rather
+    // than abandoning the idle prefetch chain after its old epoch stops.
+    if (itemPageRequests.size) scheduleItemPrefetch(epoch);
+    else void prefetchRemainingItemPages(epoch);
+  }, 500);
+}
+
+function installItemRowsPage(pageOffset, rows, total) {
+  if (itemRows.value.length !== total) {
+    itemRows.value = Array.from({ length: total }, () => null);
+    itemDatabase.loadedCount = 0;
+    itemLoadedPages.clear();
+  }
+  rows.forEach((row, index) => {
+    const rowIndex = pageOffset + index;
+    if (rowIndex >= itemRows.value.length) return;
+    if (!itemRows.value[rowIndex]) itemDatabase.loadedCount += 1;
+    itemRows.value[rowIndex] = row;
+  });
+  itemLoadedPages.add(pageOffset);
+  itemDatabase.hasMore = itemDatabase.loadedCount < itemDatabase.total;
+  itemDatabase.offset = Math.max(itemDatabase.offset, pageOffset + rows.length);
+  itemDatabase.pageOffset = pageOffset;
+}
+
+async function loadItemPage(offset, {
+  includeTotal = false,
+  epoch = itemRowsRequestSeq,
+  showError = true
+} = {}) {
+  const pageOffset = itemPageOffset(offset);
+  if (activeView.value !== "mods" || libraryMode.value !== "items") return null;
+  if (epoch !== itemRowsRequestSeq || !itemDatabase.exists) return null;
+  if (itemLoadedPages.has(pageOffset)) return itemRows.value.slice(
+    pageOffset,
+    Math.min(itemRows.value.length, pageOffset + itemDatabase.limit)
+  );
+  const pending = itemPageRequests.get(pageOffset);
+  if (pending && !pending.cancelled) return pending.promise;
+
+  const request = { id: `items:${itemRequestSession}:${++itemRequestSerial}`, cancelled: false, promise: null };
+  itemPageRequests.set(pageOffset, request);
+  request.promise = (async () => {
+    try {
+      const query = buildItemRowsQuery({
+        offset: pageOffset,
+        includeTotal,
+      });
+      const result = await window.desktopApi?.backendRequest?.(`/mods/items?${query.toString()}`, { requestId: request.id });
+      if (request.cancelled || result?.cancelled || epoch !== itemRowsRequestSeq) return null;
+      if (!result?.ok) throw new Error(result?.error || "物品列表读取失败");
+
+      const data = result.data || {};
+      if (!data.exists) {
+        itemDatabase.checked = true;
+        itemDatabase.exists = false;
+        itemRows.value = [];
+        itemDatabase.total = 0;
+        itemDatabase.loadedCount = 0;
+        itemDatabase.hasMore = false;
+        itemLoadedPages.clear();
+        return null;
+      }
+
+      const total = data.total == null
+        ? Number(itemDatabase.total || 0)
+        : Math.max(0, Number(data.total || 0));
+      if (data.total != null) {
+        itemDatabase.total = total;
+      }
+      const rows = (data.rows || []).map(mapModItemRow);
+      installItemRowsPage(pageOffset, rows, total);
+      return rows;
+    } catch (error) {
+      if (!request.cancelled && epoch === itemRowsRequestSeq) {
+        if (showError) itemDatabase.error = error.message;
+        log(`[Items Error] ${error.message}`);
+      }
+      return null;
+    }
+  })();
+  try {
+    return await request.promise;
+  } finally {
+    if (itemPageRequests.get(pageOffset) === request) itemPageRequests.delete(pageOffset);
+  }
+}
+
+async function prefetchRemainingItemPages(epoch = itemRowsRequestSeq) {
+  const prefetchToken = ++itemPrefetchEpoch;
+  itemDatabase.prefetching = true;
+  try {
+    while (epoch === itemRowsRequestSeq && prefetchToken === itemPrefetchEpoch
+        && activeView.value === "mods" && libraryMode.value === "items") {
+      // Foreground pages get the connection/SQLite time before another
+      // speculative page. One background request at a time, only while idle.
+      if (itemPageRequests.size) break;
+      const offset = nextUnloadedItemPage();
+      if (offset == null) break;
+      const rows = await loadItemPage(offset, { epoch, showError: false });
+      if (!rows) break;
+      await new Promise(resolve => window.setTimeout(resolve, 50));
+    }
+  } finally {
+    if (epoch === itemRowsRequestSeq && prefetchToken === itemPrefetchEpoch) {
+      itemDatabase.prefetching = false;
+    }
+  }
+}
+
+async function ensureItemRowsRange(start, end) {
+  if (activeView.value !== "mods" || libraryMode.value !== "items" || !itemDatabase.exists) return;
+  const total = Math.max(0, Number(itemDatabase.total) || 0);
+  const rangeStart = Math.max(0, Math.min(total, Number(start) || 0));
+  const rangeEnd = Math.max(rangeStart, Math.min(total, Number(end) || 0));
+  if (rangeEnd <= rangeStart) return;
+  const firstPage = itemPageOffset(rangeStart);
+  const lastPage = itemPageOffset(Math.max(rangeStart, rangeEnd - 1));
+  stopItemPrefetch();
+  itemViewportPages = { first: firstPage, last: lastPage };
+  // Keep one adjacent page as a reversal buffer; abort everything farther
+  // away even when scrolling within the same page of records.
+  for (const [offset, request] of itemPageRequests) {
+    if (offset < firstPage - itemDatabase.limit || offset > lastPage + itemDatabase.limit) {
+      cancelItemPageRequest(offset, request);
+    }
+  }
+  const offsets = [];
+  for (let offset = firstPage; offset <= lastPage; offset += itemDatabase.limit) {
+    offsets.push(offset);
+  }
+  const epoch = itemRowsRequestSeq;
+  const viewportPages = itemViewportPages;
+  await Promise.all(offsets.map((offset) => loadItemPage(offset, { epoch, showError: true })));
+  if (epoch === itemRowsRequestSeq && viewportPages === itemViewportPages) scheduleItemPrefetch(epoch);
 }
 
 function waitForAnimationFrame() {
@@ -4168,11 +4293,6 @@ async function waitForLocatedItemNode(scrollTarget, row, frameCount = 6) {
 }
 
 function estimateLocatedItemScrollTop(scrollTarget, index) {
-  if (itemViewMode.value === "table") {
-    const rowHeight = 60;
-    const targetTop = index * rowHeight;
-    return targetTop - Math.max(0, (scrollTarget.clientHeight - rowHeight) / 2);
-  }
   const contentWidth = Math.max(0, scrollTarget.clientWidth - 12);
   const columns = Math.max(1, Math.floor((contentWidth + 2) / 106));
   const cardWidth = Math.max(104, (contentWidth - (columns - 1) * 2) / columns);
@@ -4197,7 +4317,7 @@ function centerLocatedItemNode(scrollTarget, node) {
 async function scrollToLocatedItem(row) {
   const scrollTarget = modTableScrollTarget.value;
   if (!scrollTarget || !row) return;
-  const index = itemRows.value.findIndex((candidate) => (
+  const index = itemRows.value.findIndex((candidate) => candidate && (
     String(candidate.sourceType || "mod") === String(row.sourceType || "mod")
     && String(candidate.id) === String(row.id)
   ));
@@ -4230,28 +4350,22 @@ async function scrollToLocatedItem(row) {
 
 async function ensureLocatedItemContext(target) {
   if (!target || itemRows.value.length === 0) return target;
-  const targetIndex = itemRows.value.findIndex((candidate) => (
+  const targetIndex = itemRows.value.findIndex((candidate) => candidate && (
     String(candidate.sourceType || "mod") === String(target.sourceType || "mod")
     && String(candidate.id) === String(target.id)
   ));
   if (targetIndex < 0) return target;
 
   const pageSize = Math.max(1, Number(itemDatabase.limit) || ITEM_PAGE_SIZE);
-  const absoluteIndex = Number(itemDatabase.pageOffset || 0) + targetIndex;
-  const targetPageOffset = Math.floor(absoluteIndex / pageSize) * pageSize;
+  const targetPageOffset = Math.floor(targetIndex / pageSize) * pageSize;
   const contextStart = Math.max(0, targetPageOffset - ITEM_LOCATE_CONTEXT_PAGES * pageSize);
-  while (Number(itemDatabase.pageOffset || 0) > contextStart) {
-    const previousOffset = Number(itemDatabase.pageOffset || 0);
-    await loadItemRows({ direction: "previous" });
-    if (Number(itemDatabase.pageOffset || 0) >= previousOffset) break;
-  }
-  const contextEnd = targetPageOffset + (ITEM_LOCATE_CONTEXT_PAGES + 1) * pageSize;
-  while (itemDatabase.hasMore && Number(itemDatabase.offset || 0) < contextEnd) {
-    const nextOffset = Number(itemDatabase.offset || 0);
-    await loadItemRows();
-    if (Number(itemDatabase.offset || 0) <= nextOffset) break;
-  }
+  const contextEnd = Math.min(
+    itemDatabase.total,
+    targetPageOffset + (ITEM_LOCATE_CONTEXT_PAGES + 1) * pageSize
+  );
+  await ensureItemRowsRange(contextStart, contextEnd);
   return itemRows.value.find((candidate) => (
+    candidate &&
     String(candidate.sourceType || "mod") === String(target.sourceType || "mod")
     && String(candidate.id) === String(target.id)
   )) || target;
@@ -4285,12 +4399,11 @@ async function locateAssemblyCurrentItem(item) {
   let target = itemRows.value.find((row) => itemRowMatchesCurrentGameItem(row, item, lookup));
   if (!target) {
     // The current page may not contain the equipped item. Ask the backend for
-    // its exact page while preserving every visible filter value. The target
-    // page is loaded together with nearby context pages; filters are not reset
-    // or rewritten.
-    if (itemDatabase.loading || itemDatabase.loadingMore || !itemDatabase.exists) return false;
+    // its exact page while preserving every visible filter value, then merge
+    // that page into the sparse virtual list.
+    if (itemDatabase.loading || !itemDatabase.exists) return false;
     const query = buildItemRowsQuery({ includeTotal: true, lookup });
-    const requestSeq = ++itemRowsRequestSeq;
+    const requestSeq = itemRowsRequestSeq;
     itemDatabase.loadingMore = true;
     itemDatabase.error = "";
     try {
@@ -4305,57 +4418,24 @@ async function locateAssemblyCurrentItem(item) {
         return false;
       }
       const locatedRows = (data.rows || []).map(mapModItemRow);
-      const targetOffset = Number(data.offset || 0);
-      const contextOffsets = [];
-      for (let page = 1; page <= ITEM_LOCATE_CONTEXT_PAGES; page += 1) {
-        const contextOffset = targetOffset - page * itemDatabase.limit;
-        if (contextOffset >= 0) contextOffsets.push(contextOffset);
-      }
       const total = Number(data.total || 0);
-      for (let page = 1; page <= ITEM_LOCATE_CONTEXT_PAGES; page += 1) {
-        const contextOffset = targetOffset + locatedRows.length + (page - 1) * itemDatabase.limit;
-        if (data.has_more && (!total || contextOffset < total)) contextOffsets.push(contextOffset);
-      }
-      const contextResults = await Promise.allSettled(
-        contextOffsets.map(async (contextOffset) => {
-          const contextResponse = await window.desktopApi?.backendRequest?.(
-            `/mods/items?${buildItemRowsQuery({ offset: contextOffset })}`
-          );
-          if (!contextResponse?.ok) {
-            throw new Error(contextResponse?.error || "定位上下文页读取失败");
-          }
-          return {
-            offset: contextOffset,
-            data: contextResponse.data || {}
-          };
-        })
-      );
       if (requestSeq !== itemRowsRequestSeq) return false;
-      const successfulContextPages = contextResults
-        .filter((result) => result.status === "fulfilled")
-        .map((result) => result.value)
-        .sort((left, right) => left.offset - right.offset);
-      for (const failedResult of contextResults.filter((result) => result.status === "rejected")) {
-        log(`[Items] 定位上下文页读取失败：${failedResult.reason?.message || failedResult.reason}`);
-      }
-      const previousContextPages = successfulContextPages.filter((page) => page.offset < targetOffset);
-      const nextContextPages = successfulContextPages.filter((page) => page.offset > targetOffset);
-      const contextRows = [
-        ...previousContextPages.flatMap((page) => (page.data?.rows || []).map(mapModItemRow)),
-        ...locatedRows,
-        ...nextContextPages.flatMap((page) => (page.data?.rows || []).map(mapModItemRow))
-      ];
-      const contextOffset = previousContextPages[0]?.offset ?? targetOffset;
-      itemRows.value = contextRows;
+      itemDatabase.total = total;
+      itemDatabase.loadedCount = 0;
+      itemLoadedPages.clear();
+      itemRows.value = Array.from({ length: total }, () => null);
+      const targetOffset = itemPageOffset(Number(data.offset || 0));
+      installItemRowsPage(targetOffset, locatedRows, total);
       itemDatabase.checked = true;
       itemDatabase.exists = Boolean(data.exists);
-      itemDatabase.total = total;
-      itemDatabase.pageOffset = contextOffset;
-      itemDatabase.offset = contextOffset + contextRows.length;
-      itemDatabase.hasMore = nextContextPages.length > 0
-        ? Boolean(nextContextPages[nextContextPages.length - 1].data?.has_more)
-        : Boolean(data.has_more);
-      target = contextRows.find((row) => itemRowMatchesCurrentGameItem(row, item, lookup));
+      target = itemRows.value.find((row) => itemRowMatchesCurrentGameItem(row, item, lookup));
+      const contextStart = Math.max(0, targetOffset - ITEM_LOCATE_CONTEXT_PAGES * itemDatabase.limit);
+      const contextEnd = Math.min(
+        total,
+        targetOffset + (ITEM_LOCATE_CONTEXT_PAGES + 1) * itemDatabase.limit
+      );
+      await ensureItemRowsRange(contextStart, contextEnd);
+      target = itemRows.value.find((row) => itemRowMatchesCurrentGameItem(row, item, lookup));
     } catch (error) {
       if (requestSeq !== itemRowsRequestSeq) return false;
       itemDatabase.error = error.message;
@@ -5600,7 +5680,6 @@ function beginWorkbenchTemplateSelection(request = {}) {
   };
 
   libraryMode.value = "items";
-  itemTab.value = "工具";
   selectedItem.value = null;
   selectedMod.value = null;
   activeView.value = "mods";
@@ -5715,6 +5794,7 @@ function selectMod(row) {
   selectedModItems.value = [];
   selectedModItemsLoading.value = false;
   selectedModItemsError.value = "";
+  selectedModUncensors.value = null;
   selectedModUnity3dDependencies.value = [];
   selectedModUnity3dDependenciesLoading.value = false;
   selectedModUnity3dDependenciesError.value = "";
@@ -5723,6 +5803,7 @@ function selectMod(row) {
   unity3dRepairResult.value = null;
   if (modTab.value === "物品") {
     loadSelectedModItems();
+    loadSelectedModUncensors();
     loadSelectedModUnity3dDependencies();
   } else if (modTab.value === "诊断") {
     loadSelectedModDiagnostics();
@@ -5736,10 +5817,35 @@ function enterModBulkMode() {
 function exitModBulkMode() {
   modBulkMode.value = false;
   selectedModIds.value = new Set();
+  modSelectionAnchorId.value = null;
 }
 
-function toggleModSelection(row) {
+function selectModRange(row) {
+  const rows = modRows.value;
+  const targetIndex = rows.findIndex((item) => Number(item.id) === Number(row.id));
+  if (targetIndex < 0) return;
+  const anchorIndex = rows.findIndex((item) => Number(item.id) === modSelectionAnchorId.value);
+  const startIndex = anchorIndex < 0 ? targetIndex : anchorIndex;
+  const next = new Set(selectedModIds.value);
+  for (let index = Math.min(startIndex, targetIndex); index <= Math.max(startIndex, targetIndex); index += 1) {
+    next.add(Number(rows[index].id));
+  }
+  modBulkMode.value = true;
+  selectedModIds.value = next;
+  if (anchorIndex < 0) modSelectionAnchorId.value = Number(row.id);
+}
+
+function toggleModSelection(row, event = {}) {
   if (!row?.id) return;
+  if (event.shiftKey) {
+    selectModRange(row);
+    // A Shift-click on a checked endpoint must stay checked, even if Vue's
+    // previous checked prop already matches the newly selected range.
+    if (event.currentTarget?.type === "checkbox") {
+      event.currentTarget.checked = selectedModIds.value.has(Number(row.id));
+    }
+    return;
+  }
   const id = Number(row.id);
   const next = new Set(selectedModIds.value);
   if (next.has(id)) {
@@ -5748,17 +5854,24 @@ function toggleModSelection(row) {
     next.add(id);
   }
   selectedModIds.value = next;
+  modSelectionAnchorId.value = id;
 }
 
-function handleModRowClick(row) {
+function handleModRowClick(row, event = {}) {
   if (!row?.id) return;
-  if (modBulkMode.value && !selectedModIds.value.has(Number(row.id))) {
-    toggleModSelection(row);
+  if (event.shiftKey) {
+    selectModRange(row);
+  } else {
+    if (modBulkMode.value && !selectedModIds.value.has(Number(row.id))) {
+      toggleModSelection(row);
+    }
+    modSelectionAnchorId.value = Number(row.id);
   }
   selectMod(row);
 }
 
 function toggleAllVisibleMods() {
+  modSelectionAnchorId.value = null;
   const next = new Set(selectedModIds.value);
   if (allVisibleModsSelected.value) {
     visibleModIds.value.forEach((id) => next.delete(id));
@@ -5771,6 +5884,7 @@ function toggleAllVisibleMods() {
 function syncSelectedModIdsWithVisibleRows() {
   const visible = new Set(visibleModIds.value);
   selectedModIds.value = new Set([...selectedModIds.value].filter((id) => visible.has(id)));
+  if (!visible.has(modSelectionAnchorId.value)) modSelectionAnchorId.value = null;
 }
 
 async function openModItemInItemBrowser(item) {
@@ -5780,15 +5894,16 @@ async function openModItemInItemBrowser(item) {
 
   activeView.value = "mods";
   libraryMode.value = "items";
-  itemTab.value = "详情";
   resetItemBrowserNavigationFilters(guid, selectedMod.value.id);
 
   await ensureItemDatabaseLoaded({ force: true });
 
-  let target = itemRows.value.find((row) => Number(row.id) === Number(item.id));
+  let target = itemRows.value.find((row) => row && Number(row.id) === Number(item.id));
   while (!target && itemDatabase.hasMore) {
+    const loadedCount = itemDatabase.loadedCount;
     await loadItemRows();
-    target = itemRows.value.find((row) => Number(row.id) === Number(item.id));
+    if (itemDatabase.loadedCount === loadedCount) break;
+    target = itemRows.value.find((row) => row && Number(row.id) === Number(item.id));
   }
 
   if (target) {
@@ -5807,7 +5922,7 @@ async function openCardDependencyItem(dependency) {
     if (!result?.ok) showMissingItemPrompt(dependency);
     return;
   }
-  if (dependency?.dependency_type === "scene") {
+  if (["scene", "uncensor"].includes(dependency?.dependency_type)) {
     if (dependency.matched) {
       await openPackagedMod(dependency.mod_id, dependency.zipmod?.id);
     } else {
@@ -5825,7 +5940,6 @@ async function openCardDependencyItem(dependency) {
 
   activeView.value = "mods";
   libraryMode.value = "items";
-  itemTab.value = "详情";
   resetItemBrowserNavigationFilters(
     dependency.item.zipmod_guid || dependency.mod_id || "",
     dependency.item.zipmod_id || dependency.zipmod?.id || 0
@@ -5834,10 +5948,12 @@ async function openCardDependencyItem(dependency) {
   await ensureItemDatabaseLoaded({ force: true });
 
   const targetId = Number(dependency.item.id);
-  let target = itemRows.value.find((row) => Number(row.id) === targetId);
+  let target = itemRows.value.find((row) => row && Number(row.id) === targetId);
   while (!target && itemDatabase.hasMore) {
+    const loadedCount = itemDatabase.loadedCount;
     await loadItemRows();
-    target = itemRows.value.find((row) => Number(row.id) === targetId);
+    if (itemDatabase.loadedCount === loadedCount) break;
+    target = itemRows.value.find((row) => row && Number(row.id) === targetId);
   }
 
   if (target) {
@@ -5874,9 +5990,11 @@ async function openPackagedMod(guid, zipmodId = 0) {
       await checkModDatabase();
     }
     libraryMode.value = "mods";
-    modTab.value = "详情";
+    modTab.value = DEFAULT_MOD_TAB;
     modFilters.author = "";
+    modFilters.authorMissing = false;
     modFilters.status = "";
+    modFilters.type = "";
     dependencyUsageFilter.value = "";
     modRows.value = [target];
     selectedMod.value = null;
@@ -5921,19 +6039,37 @@ function resetMissingItemPromptRemote() {
 
 function showMissingItemPrompt(dependency) {
   const name = dependency?.item?.name || dependency?.name || dependency?.mod_id || "未知物品";
-  missingItemPrompt.kind = dependency?.displayMode === "mod" ? "mod" : "item";
+  missingItemPrompt.kind = dependency?.dependency_type === "uncensor" ? "uncensor"
+    : dependency?.displayMode === "mod" ? "mod" : "item";
   missingItemPrompt.name = name;
   missingItemPrompt.modId = dependency?.mod_id || dependency?.item?.zipmod_guid || "";
   missingItemPrompt.property = dependency?.property || "";
   missingItemPrompt.open = true;
   syncMissingItemPromptRemote();
-  log(`[Cards] 物品缺失：${name}`);
+  log(`[Cards] 依赖缺失：${name}`);
+}
+
+async function openItemSourceModInFolder(row) {
+  if (!row || row.isBuiltin || row.raw?.source_type === "builtin") return;
+  closeItemContextMenu();
+  try {
+    const zipmodId = Number(row.zipmodId || row.raw?.zipmod_id || 0);
+    if (!zipmodId) throw new Error("缺少关联模组 ID");
+    const query = new URLSearchParams({ zipmod_id: String(zipmodId), limit: "1" });
+    const result = await window.desktopApi?.backendRequest?.(`/mods/zipmods?${query.toString()}`);
+    if (!result?.ok) throw new Error(result?.error || "所属模组读取失败");
+    const filePath = result.data?.rows?.[0]?.file_path;
+    if (!filePath) throw new Error("所属模组没有文件路径");
+    const revealed = await window.desktopApi?.showItemInFolder?.(filePath);
+    if (!revealed?.ok) throw new Error(revealed?.error || "无法打开所属模组文件夹");
+  } catch (error) {
+    log(`[Items Error] ${error.message}`);
+  }
 }
 
 async function locateSourceMod(row = selectedItem.value) {
   if (!row || row.isBuiltin || row.raw?.source_type === "builtin") return;
   const zipmodId = Number(row.zipmodId || row.raw?.zipmod_id || 0);
-  const sourceAuthor = String(row.raw?.author || row.author || "").trim();
   if (!zipmodId) {
     log("[Items Error] 缺少关联模组 ID");
     return;
@@ -5941,9 +6077,9 @@ async function locateSourceMod(row = selectedItem.value) {
 
   window.clearTimeout(modFilterTimer);
   libraryMode.value = "mods";
-  modTab.value = "详情";
-  modFilters.author = sourceAuthor && sourceAuthor !== "-" ? sourceAuthor : UNKNOWN_AUTHOR_LABEL;
+  modTab.value = DEFAULT_MOD_TAB;
   modFilters.status = "";
+  modFilters.type = "";
   dependencyUsageFilter.value = "";
   const query = new URLSearchParams({ zipmod_id: String(zipmodId), limit: "1" });
   const result = await window.desktopApi?.backendRequest?.(`/mods/zipmods?${query.toString()}`);
@@ -5954,6 +6090,8 @@ async function locateSourceMod(row = selectedItem.value) {
     log(`[Items Error] 未找到来源模组：${row.sourceMod || zipmodId}`);
     return;
   }
+  modFilters.authorMissing = Boolean(targetRow.author_missing);
+  modFilters.author = modFilters.authorMissing ? MISSING_AUTHOR_LABEL : targetRow.author || "";
   if (!modDatabase.checked || !modDatabase.exists) {
     await checkModDatabase();
   }
@@ -5988,6 +6126,26 @@ async function loadSelectedModItems() {
     log(`[Mods Error] ${error.message}`);
   } finally {
     if (requestSeq === selectedModItemsRequestSeq) selectedModItemsLoading.value = false;
+  }
+}
+
+async function loadSelectedModUncensors() {
+  const mod = selectedMod.value;
+  if (!mod?.raw?.mod_types?.includes("uncensor") || selectedModUncensors.value?.loading) return;
+
+  const request = reactive({ entries: [], loading: true, error: "" });
+  selectedModUncensors.value = request;
+  try {
+    const result = await window.desktopApi?.backendRequest?.(`/mods/zipmods/${mod.id}/manifest`);
+    if (selectedMod.value?.id !== mod.id || selectedModUncensors.value !== request) return;
+    if (!result?.ok) throw new Error(result?.error || "读取解码资源失败");
+    request.entries = result.uncensor_entries || [];
+  } catch (error) {
+    if (selectedMod.value?.id !== mod.id || selectedModUncensors.value !== request) return;
+    request.error = "无法读取解码资源";
+    log(`[Mods Error] ${error.message}`);
+  } finally {
+    request.loading = false;
   }
 }
 
@@ -6026,6 +6184,7 @@ function setModTab(tab) {
   }
   if (tab === "物品") {
     loadSelectedModItems();
+    loadSelectedModUncensors();
     loadSelectedModUnity3dDependencies();
   }
 }
@@ -6056,13 +6215,18 @@ async function loadSelectedModDiagnostics() {
   }
 }
 
+const unity3dReferenceLabels = {
+  MainAB: "主资源包（MainAB）",
+  TexAB: "贴图包（TexAB）"
+};
+
 function unity3dIssueTitle(issue) {
   if (issue.type === "manifest_author") return "缺少模组作者";
   if (issue.type === "thumbnail") return "缩略图异常";
   if (issue.type === "duplicate_zipmod") return "存在重复模组";
   if (issue.type === "unity3d_compression") return "未压缩unity3d";
-  if (issue.status === "error") return "Unity3D 文件资源读取异常";
-  if (["in_game", "not_in_mod"].includes(issue.status)) return "Unity3D 文件不在当前 zipmod 内";
+  if (issue.status === "error") return "Unity3D 读取异常，请修复";
+  if (["in_game", "not_in_mod"].includes(issue.status)) return "外部 Unity3D 依赖";
   if (issue.status === "missing") return "Unity3D \u6587\u4ef6\u65e0\u6cd5\u627e\u5230";
   if (issue.status === "duplicate") return "存在重复模组";
   return "Unity3D \u6587\u4ef6\u5f02\u5e38";
@@ -6073,10 +6237,11 @@ function unity3dIssueSummary(issue) {
   if (issue.type === "thumbnail") return "部分物品缩略图缺失或读取失败。";
   if (issue.type === "duplicate_zipmod") return "同一 GUID 存在多个 zipmod 文件。";
   if (issue.type === "unity3d_compression") return "模组依赖的 Unity3D 使用未压缩格式。";
-  if (issue.status === "error") return "Unity3D 文件存在，但没有解析出可用 Unity 资源。";
+  if (issue.status === "error") return "Unity3D 读取异常，请修复。";
   if (["in_game", "not_in_mod"].includes(issue.status)) {
-    if (issue.source === "other_zipmod") return "Unity3D 文件不在当前 zipmod 内，由其它 zipmod 提供。";
-    return "Unity3D 文件不在当前 zipmod 内。";
+    const fileName = diagnosticFileName(issue.path);
+    const source = issue.source === "other_zipmod" ? "其它 zipmod" : "游戏目录";
+    return `物品引用的 ${fileName} 由${source}提供。`;
   }
   if (issue.status === "missing") return "Unity3D 文件缺失。";
   if (issue.status === "duplicate") return "存在重复文件。";
@@ -6102,10 +6267,9 @@ function unity3dIssueSolution(issue) {
   return issue.solution || "-";
 }
 
-function unity3dIssueFileName(issue) {
-  const path = String(issue?.path || "").trim();
-  if (!path) return "-";
-  return path.split(/[\\/]/).filter(Boolean).pop() || path;
+function diagnosticFileName(path) {
+  const value = String(path || "").trim();
+  return value.split(/[\\/]/).filter(Boolean).pop() || value || "-";
 }
 
 function itemUnity3dFileName(item) {
@@ -6170,6 +6334,9 @@ async function repairUnity3dIssue(issue) {
       throw new Error(result?.error || "\u4fee\u590d\u5931\u8d25");
     }
     unity3dRepairResult.value = result;
+    if (result.status === "partial") {
+      log(`[Mods Warning] 部分完成，未处理 ${result.member_skipped?.length || result.unresolved_count || 0} 个 Unity3D 文件`);
+    }
     log(`[Mods] ${result.message || "unity3d repair completed"}`);
     selectedModDiagnostics.value = null;
     await loadSelectedModDiagnostics();
@@ -6191,6 +6358,24 @@ async function bulkRepairUnity3dFromGame() {
 }
 
 const openBulkRepairUnity3dPrompt = bulkRepairUnity3dFromGame;
+
+async function submitModBulkTaskInBackground(action, type, payload, onDone) {
+  bulkActionBusy.value = action;
+  try {
+    return await submitTaskInBackground(type, payload, async (task) => {
+      try {
+        await onDone(task);
+      } catch (error) {
+        log(`[Mods Error] ${error.message}`);
+      } finally {
+        bulkActionBusy.value = "";
+      }
+    });
+  } catch (error) {
+    bulkActionBusy.value = "";
+    throw error;
+  }
+}
 
 async function submitBulkRepairUnity3dFromGame() {
   const zipmodIds = [...selectedModIds.value];
@@ -6220,24 +6405,26 @@ async function submitBulkRepackUnity3d() {
   const zipmodIds = [...selectedModIds.value];
   if (zipmodIds.length === 0 || bulkActionBusy.value) return;
 
-  bulkActionBusy.value = "repack";
   bulkRepackPrompt.error = "";
   try {
-    await submitTaskInBackground("bulk_repack_zipmods_unity3d_lzma", { zipmod_ids: zipmodIds }, async (task) => {
+    await submitModBulkTaskInBackground("repack", "bulk_repack_zipmods_unity3d_lzma", { zipmod_ids: zipmodIds }, async (task) => {
+      selectedModDiagnostics.value = null;
+      await refreshModDatabaseList();
       if (task.status === "completed") {
-        selectedModDiagnostics.value = null;
-        await refreshModDatabaseList();
+        if (task.data?.status === "partial") {
+          bulkRepackPrompt.error = `${taskSummary(task)}。未完成项可重新选择后重试，详情见任务日志。`;
+          bulkRepackPrompt.open = true;
+          log(`[Mods Warning] ${bulkRepackPrompt.error}`);
+        }
       } else if (task.status === "failed") {
         bulkRepackPrompt.error = task.error || "批量重压缩失败";
         bulkRepackPrompt.open = true;
         log(`[Mods Error] ${bulkRepackPrompt.error}`);
       }
-      bulkActionBusy.value = "";
     });
     bulkRepackPrompt.open = false;
   } catch (error) {
     bulkRepackPrompt.error = error.message;
-    bulkActionBusy.value = "";
     log(`[Mods Error] ${error.message}`);
   }
 }
@@ -6258,23 +6445,21 @@ async function submitBulkDuplicateCleanup() {
   const zipmodIds = [...selectedModIds.value];
   if (zipmodIds.length === 0 || bulkActionBusy.value) return;
 
-  bulkActionBusy.value = "duplicates";
   bulkDuplicateCleanupPrompt.error = "";
   try {
-    await submitTaskInBackground("bulk_cleanup_duplicate_zipmods", { zipmod_ids: zipmodIds }, async (task) => {
+    await submitModBulkTaskInBackground("duplicates", "bulk_cleanup_duplicate_zipmods", { zipmod_ids: zipmodIds }, async (task) => {
       if (task.status === "completed") {
+        invalidateItemBrowserRows();
         selectedModDiagnostics.value = null;
         await refreshModDatabaseList();
       } else if (task.status === "failed") {
         bulkDuplicateCleanupPrompt.error = task.error || "智能清理重复模组失败";
         log(`[Mods Error] ${bulkDuplicateCleanupPrompt.error}`);
       }
-      bulkActionBusy.value = "";
     });
     bulkDuplicateCleanupPrompt.open = false;
   } catch (error) {
     bulkDuplicateCleanupPrompt.error = error.message;
-    bulkActionBusy.value = "";
     log(`[Mods Error] ${error.message}`);
   }
 }
@@ -6283,11 +6468,11 @@ async function submitBulkDeleteZipmods() {
   const zipmodIds = [...selectedModIds.value];
   if (zipmodIds.length === 0 || bulkActionBusy.value) return;
 
-  bulkActionBusy.value = "delete";
   bulkDeletePrompt.error = "";
   try {
-    await submitTaskInBackground("bulk_delete_zipmods", { zipmod_ids: zipmodIds }, async (task) => {
+    await submitModBulkTaskInBackground("delete", "bulk_delete_zipmods", { zipmod_ids: zipmodIds }, async (task) => {
       if (task.status === "completed") {
+        invalidateItemBrowserRows();
         selectedModDiagnostics.value = null;
         selectedMod.value = null;
         selectedModIds.value = new Set();
@@ -6296,12 +6481,10 @@ async function submitBulkDeleteZipmods() {
         bulkDeletePrompt.error = task.error || "批量删除模组失败";
         log(`[Mods Error] ${bulkDeletePrompt.error}`);
       }
-      bulkActionBusy.value = "";
     });
     bulkDeletePrompt.open = false;
   } catch (error) {
     bulkDeletePrompt.error = error.message;
-    bulkActionBusy.value = "";
     log(`[Mods Error] ${error.message}`);
   }
 }
@@ -6325,22 +6508,22 @@ async function bulkUpdateModAuthors() {
     return;
   }
 
-  bulkActionBusy.value = "author";
   bulkAuthorPrompt.error = "";
 
   try {
-    await submitTaskInBackground("bulk_update_zipmod_authors", { zipmod_ids: zipmodIds, author }, async (task) => {
+    await submitModBulkTaskInBackground("author", "bulk_update_zipmod_authors", { zipmod_ids: zipmodIds, author }, async (task) => {
       if (task.status === "completed") {
         selectedModDiagnostics.value = null;
         await refreshModDatabaseList();
+        log("[Mods] bulk author update completed");
+      } else if (task.status === "failed") {
+        bulkAuthorPrompt.error = task.error || "批量修改作者失败";
+        log(`[Mods Error] ${bulkAuthorPrompt.error}`);
       }
     });
     bulkAuthorPrompt.open = false;
-    log("[Mods] bulk author update completed");
   } catch (error) {
     bulkAuthorPrompt.error = error.message;
-  } finally {
-    bulkActionBusy.value = "";
   }
 }
 
@@ -6394,11 +6577,10 @@ async function submitBulkExport() {
     return;
   }
 
-  bulkActionBusy.value = "export";
   bulkExportPrompt.confirmMove = false;
   bulkExportPrompt.error = "";
   try {
-    await submitTaskInBackground("bulk_export_zipmods", {
+    await submitModBulkTaskInBackground("export", "bulk_export_zipmods", {
       zipmod_ids: zipmodIds,
       target_dir: targetDir,
       mode
@@ -6409,7 +6591,6 @@ async function submitBulkExport() {
         bulkExportPrompt.error = task.error || "批量导出模组失败";
         log(`[Mods Error] ${bulkExportPrompt.error}`);
       }
-      bulkActionBusy.value = "";
     });
     bulkExportPrompt.open = false;
     window.requestAnimationFrame(() => document.activeElement?.blur?.());
@@ -6417,7 +6598,6 @@ async function submitBulkExport() {
     await saveAppSettings();
   } catch (error) {
     bulkExportPrompt.error = error.message;
-    bulkActionBusy.value = "";
     log(`[Mods Error] ${error.message}`);
   }
 }
@@ -6466,6 +6646,7 @@ async function submitBulkOrganize() {
 const missingThumbnailTargetItems = computed(() => {
   const sourceId = Number(selectedItem.value?.id || 0);
   return itemRows.value.filter((item) => {
+    if (!item) return false;
     if (Number(item.id) === sourceId) return false;
     if (item.itemDomain === "studio") return false;
     const thumbnailStatus = String(item.raw?.thumbnail_status || "");
@@ -6644,12 +6825,11 @@ async function repairThumbnailItem(item = selectedItem.value, options = {}) {
       if (modTab.value === "诊断") await loadSelectedModDiagnostics();
       if (modTab.value === "物品") await loadSelectedModItems();
     }
-    // Importing one thumbnail updates one zipmod and reindexes only that
-    // zipmod's item rows. Update the visible row/detail in place instead of
-    // resetting and reloading the entire item database list.
+    // Normal imports reindex one zipmod; Studio screenshots preserve its item
+    // rows. Refresh the cached row without resetting the item browser.
     const updatedRow = result.item ? mapModItemRow(result.item) : null;
-    if (updatedRow && libraryMode.value === "items") {
-      const rowIndex = itemRows.value.findIndex((row) => (
+    if (updatedRow) {
+      const rowIndex = itemRows.value.findIndex((row) => row && (
         Number(row.id) === Number(item.id)
         || (
           String(row.raw?.item_id || "") === String(item.raw?.item_id || "")
@@ -6660,7 +6840,7 @@ async function repairThumbnailItem(item = selectedItem.value, options = {}) {
       if (rowIndex >= 0) {
         itemRows.value[rowIndex] = updatedRow;
       }
-      if (selectedItem.value && (rowIndex >= 0 || Number(selectedItem.value.id) === Number(item.id))) {
+      if (selectedItem.value && Number(selectedItem.value.id) === Number(item.id)) {
         selectedItem.value = updatedRow;
       }
     }
@@ -6846,6 +7026,7 @@ async function cleanupDuplicateZipmods(duplicateIds = null, zipmodIdOverride = n
     log(`[Mods] ${result.message || "duplicate zipmods cleaned"}`);
     const clearedIds = new Set((result.cleared_ids || ids || []).map((id) => Number(id)));
     if (clearedIds.size > 0) {
+      invalidateItemBrowserRows();
       duplicateZipmodPrompt.items = duplicateZipmodPrompt.items.filter((item) => !clearedIds.has(Number(item.id)));
       if (duplicateZipmodPrompt.analysis?.candidates) {
         duplicateZipmodPrompt.analysis = {
@@ -6901,6 +7082,7 @@ async function mergeDuplicateZipmod(candidate) {
       throw new Error(result?.error || "合并重复模组失败");
     }
     log(`[Mods] ${result.message || "duplicate zipmod merged"}`);
+    invalidateItemBrowserRows();
     duplicateZipmodPrompt.open = false;
     duplicateZipmodDeleteConfirm.open = false;
     selectedModDiagnostics.value = null;
@@ -6993,6 +7175,7 @@ async function confirmKeepDuplicateZipmodCandidate() {
       throw new Error(result?.error || "删除重复模组失败");
     }
     log(`[Mods] ${result.message || "primary zipmod deleted"}`);
+    invalidateItemBrowserRows();
     duplicateZipmodPrompt.open = false;
     selectedModDiagnostics.value = null;
     await refreshModDatabaseList();
@@ -7040,6 +7223,7 @@ async function confirmDeleteSelectedMod() {
       deleteModPrompt.notice = result.message || "文件被占用，删除请求已排队，解除占用后会自动继续。";
       return;
     }
+    invalidateItemBrowserRows();
     deleteModPrompt.open = false;
     deleteModPrompt.mod = null;
     selectedModDiagnostics.value = null;
@@ -7113,7 +7297,7 @@ async function openManifestEditor() {
     guid: selectedMod.value.guid || "",
     name: selectedMod.value.name || "",
     version: selectedMod.value.version === "-" ? "" : selectedMod.value.version || "",
-    author: selectedMod.value.author === UNKNOWN_AUTHOR_LABEL ? "" : selectedMod.value.author || ""
+    author: selectedMod.value.raw?.author_missing ? "" : selectedMod.value.author || ""
   };
   loadZipmodAuthors();
 
@@ -7215,6 +7399,12 @@ async function checkModDatabase() {
     const database = result.database || {};
     modDatabase.checked = true;
     modDatabase.exists = Boolean(database.exists);
+    modDatabase.databaseVersion = String(database.database_version || "");
+    modDatabase.builderVersion = String(database.builder_version || "");
+    modDatabase.requiresFullRebuild = Boolean(database.exists && database.requires_full_rebuild);
+    if (modDatabase.requiresFullRebuild) {
+      taskHint.value = "数据库版本不一致，请全量重建数据库";
+    }
     modDatabase.total = Number(database.zipmod_count || 0);
     modDatabase.filteredTotal = modDatabase.total;
     stats.zipmodErrors = Number(database.zipmod_error_count ?? stats.zipmodErrors);
@@ -7224,7 +7414,11 @@ async function checkModDatabase() {
     stats.lastDatabaseBuiltAt = database.last_built_at || stats.lastDatabaseBuiltAt;
     itemDatabase.checked = true;
     itemDatabase.exists = Boolean(database.exists);
-    itemDatabase.total = Number(database.item_count || 0) + Number(database.builtin_item_count || 0);
+    // This is the database-wide summary, not the active item query's count.
+    // A slow post-mutation check can finish after a filtered page has loaded;
+    // overwriting its total makes prefetch allocate phantom rows and discard
+    // already loaded pages. Only /mods/items may set the query's total.
+    const databaseItemTotal = Number(database.item_count || 0) + Number(database.builtin_item_count || 0);
     stats.zipmods = Number(database.zipmod_count ?? stats.zipmods);
     stats.modItems = Number(database.item_count ?? stats.modItems);
     stats.builtinItems = Number(database.builtin_item_count ?? stats.builtinItems);
@@ -7239,11 +7433,17 @@ async function checkModDatabase() {
       modDatabase.hasMore = false;
     }
 
-    if (!itemDatabase.exists || itemDatabase.total === 0) {
+    if (!itemDatabase.exists || databaseItemTotal === 0) {
+      itemPrefetchEpoch += 1;
+      itemLoadedPages.clear();
+      cancelAllItemPageRequests();
       itemRows.value = [];
       selectedItem.value = null;
       itemDatabase.offset = 0;
       itemDatabase.pageOffset = 0;
+      itemDatabase.total = 0;
+      itemDatabase.loadedCount = 0;
+      itemDatabase.prefetching = false;
       itemDatabase.hasMore = false;
       itemDatabase.loadingPrevious = false;
     }
@@ -7282,13 +7482,23 @@ async function checkStartupDatabaseChanges() {
   if (isBusy.value) return;
   try {
     await checkModDatabase();
-    const result = await window.desktopApi?.backendRequest?.(
-      `/mods/database/changes?game_dir=${encodeQuery(paths.gameDir)}`
-    );
+    const query = new URLSearchParams({ game_dir: paths.gameDir });
+    for (const directory of managerSettings.auxiliaryModDirs) {
+      query.append("auxiliary_mod_dir", directory);
+    }
+    const result = await window.desktopApi?.backendRequest?.(`/mods/database/changes?${query}`);
     if (!result?.ok) {
       throw new Error(result?.error || "检查数据库变化失败");
     }
     const data = result.data || {};
+    if (data.requires_full_rebuild && data.exists) {
+      modDatabase.requiresFullRebuild = true;
+      modDatabase.databaseVersion = String(data.database_version || "");
+      modDatabase.builderVersion = String(data.builder_version || "");
+      taskHint.value = "数据库版本不一致，请全量重建数据库";
+      log(`[Database] 数据库版本 ${data.database_version || "未标记"}，构建器版本 ${data.builder_version}，请全量重建数据库`);
+      return;
+    }
     if (!data.needs_rebuild) {
       log("[Database] 数据库已是最新状态");
       return;
@@ -7309,6 +7519,7 @@ async function checkStartupDatabaseChanges() {
       `[Database] 检测到较大变动，请手动重建数据库。zipmods=${changes.zipmods?.changed_total ?? 0}, cards=${changes.cards?.changed_total ?? 0}`
     );
   } catch (error) {
+    taskHint.value = error.message;
     log(`[Database Error] ${error.message}`);
   }
 }
@@ -7320,6 +7531,7 @@ async function loadModRows({ reset = false } = {}) {
   if (!reset && modDatabase.total === 0) return;
   if (!reset && !modDatabase.hasMore && modRows.value.length > 0) return;
 
+  if (reset) modSelectionAnchorId.value = null;
   const offset = reset ? 0 : modRows.value.length;
   modDatabase.loading = reset;
   modDatabase.loadingMore = !reset;
@@ -7330,8 +7542,12 @@ async function loadModRows({ reset = false } = {}) {
       offset: String(offset),
       limit: String(modDatabase.limit)
     });
-    if (modFilters.author) query.set("author", modFilters.author);
+    if (modFilters.authorMissing) query.set("author_missing", "1");
+    else if (modFilters.author) query.set("author", modFilters.author);
     if (modFilters.status) query.set("status", modFilters.status);
+    if (modFilters.type) query.set("mod_type", modFilters.type);
+    query.set("sort_by", modFilters.sortBy);
+    query.set("sort_order", modFilters.sortOrder);
     if (dependencyUsageFilter.value) query.set("usage", dependencyUsageFilter.value);
     const result = await window.desktopApi?.backendRequest?.(`/mods/zipmods?${query.toString()}`);
     if (!result?.ok) {
@@ -7374,112 +7590,62 @@ async function loadModRows({ reset = false } = {}) {
   }
 }
 
-async function loadItemRows({ reset = false, direction = "next" } = {}) {
-  if (libraryMode.value !== "items") return;
-  const loadingPrevious = !reset && direction === "previous";
-  if (!reset && (
-    itemDatabase.loading
-    || itemDatabase.loadingMore
-    || itemDatabase.loadingPrevious
-  )) return;
+async function loadItemRows({ reset = false, direction = "next", preserveViewport = false } = {}) {
+  if (activeView.value !== "mods" || libraryMode.value !== "items") return;
   if (!itemDatabase.exists) return;
-  if (!reset && itemDatabase.total === 0) return;
-  if (loadingPrevious && itemDatabase.pageOffset <= 0) return;
-  if (!loadingPrevious && !itemDatabase.hasMore && itemRows.value.length > 0) return;
-
-  const offset = reset
-    ? 0
-    : loadingPrevious
-      ? Math.max(0, itemDatabase.pageOffset - itemDatabase.limit)
-      : itemDatabase.offset;
-  const requestSeq = ++itemRowsRequestSeq;
-  const scrollTarget = loadingPrevious ? modTableScrollTarget.value : null;
-  const previousScrollTop = Number(scrollTarget?.scrollTop || 0);
-  const previousScrollHeight = Number(scrollTarget?.scrollHeight || 0);
   if (reset) {
-    itemRows.value = [];
+    if (
+      itemDatabase.loading
+      && itemResetPromise
+      && itemResetPromiseSeq === itemRowsRequestSeq
+    ) {
+      return itemResetPromise;
+    }
+    const requestSeq = ++itemRowsRequestSeq;
+    itemPrefetchEpoch += 1;
+    itemLoadedPages.clear();
+    cancelAllItemPageRequests();
+    itemRows.value = preserveViewport
+      ? Array.from({ length: itemDatabase.total }, () => null)
+      : [];
     selectedItem.value = null;
     itemDatabase.offset = 0;
     itemDatabase.pageOffset = 0;
-    itemDatabase.total = 0;
-    itemDatabase.hasMore = false;
+    if (!preserveViewport) itemDatabase.total = 0;
+    itemDatabase.loadedCount = 0;
+    itemDatabase.prefetching = false;
     itemDatabase.loadingMore = false;
     itemDatabase.loadingPrevious = false;
-  }
-  itemDatabase.loading = reset;
-  itemDatabase.loadingMore = !reset && !loadingPrevious;
-  itemDatabase.loadingPrevious = loadingPrevious;
-  itemDatabase.error = "";
-
-  try {
-    const query = new URLSearchParams({
-      offset: String(offset),
-      limit: String(itemDatabase.limit)
-    });
-    if (itemFilters.search.trim()) query.set("search", itemFilters.search.trim());
-    if (itemNavigationZipmodId.value > 0) {
-      query.set("zipmod_id", String(itemNavigationZipmodId.value));
-    }
-    if (itemFilters.kind) query.set("kind", itemFilters.kind);
-    if (itemFilters.author) query.set("author", itemFilters.author);
-    if (itemFilters.status) query.set("status", itemFilters.status);
-    if (dependencyUsageFilter.value) query.set("usage", dependencyUsageFilter.value);
-    query.set("source", itemFilters.source || "all");
-    query.set("include_total", reset ? "1" : "0");
-    if (paths.gameDir) query.set("game_dir", paths.gameDir);
-    const result = await window.desktopApi?.backendRequest?.(`/mods/items?${query.toString()}`);
-    if (requestSeq !== itemRowsRequestSeq) return;
-    if (!result?.ok) {
-      throw new Error(result?.error || "物品列表读取失败");
-    }
-
-    const data = result.data || {};
-    if (!data.exists) {
-      itemDatabase.checked = true;
-      itemDatabase.exists = false;
-      itemRows.value = [];
-      selectedItem.value = null;
-      itemDatabase.offset = 0;
-      itemDatabase.pageOffset = 0;
-      itemDatabase.total = 0;
-      itemDatabase.hasMore = false;
-      log("[Items] database changes checked");
-      return;
-    }
-
-    const rows = (data.rows || []).map(mapModItemRow);
-    if (reset) {
-      itemRows.value = rows;
-      itemDatabase.pageOffset = offset;
-    } else if (loadingPrevious) {
-      itemRows.value = [...rows, ...itemRows.value];
-      itemDatabase.pageOffset = offset;
-    } else {
-      itemRows.value = [...itemRows.value, ...rows];
-    }
-    if (reset) selectedItem.value = null;
-    if (!loadingPrevious) itemDatabase.offset = offset + rows.length;
-    if (data.total != null) itemDatabase.total = Number(data.total || 0);
-    itemDatabase.hasMore = Boolean(data.has_more);
-    if (loadingPrevious) {
-      await nextTick();
-      if (requestSeq === itemRowsRequestSeq && scrollTarget) {
-        const addedHeight = Math.max(0, scrollTarget.scrollHeight - previousScrollHeight);
-        scrollTarget.scrollTop = previousScrollTop + addedHeight;
-        captureModTableScrollPosition("items", scrollTarget);
+    itemDatabase.hasMore = false;
+    itemDatabase.loading = true;
+    itemDatabase.error = "";
+    const request = (async () => {
+      const rows = await loadItemPage(0, {
+        includeTotal: true,
+        epoch: requestSeq,
+        showError: true
+      });
+      if (rows && requestSeq === itemRowsRequestSeq) itemRowsStale = false;
+      if (rows && requestSeq === itemRowsRequestSeq && itemDatabase.total > 0) {
+        scheduleItemPrefetch(requestSeq);
       }
-    }
-  } catch (error) {
-    if (requestSeq !== itemRowsRequestSeq) return;
-    itemDatabase.error = error.message;
-    log(`[Items Error] ${error.message}`);
-  } finally {
-    if (requestSeq === itemRowsRequestSeq) {
-      itemDatabase.loading = false;
-      itemDatabase.loadingMore = false;
-      itemDatabase.loadingPrevious = false;
+      return rows;
+    })();
+    itemResetPromise = request;
+    itemResetPromiseSeq = requestSeq;
+    try {
+      return await request;
+    } finally {
+      if (itemResetPromise === request) itemResetPromise = null;
+      if (requestSeq === itemRowsRequestSeq) itemDatabase.loading = false;
     }
   }
+  if (itemDatabase.total === 0) return;
+  const offset = direction === "previous"
+    ? Math.max(0, itemDatabase.pageOffset - itemDatabase.limit)
+    : nextUnloadedItemPage();
+  if (offset == null) return;
+  await loadItemPage(offset, { showError: true });
 }
 
 async function ensureModDatabaseLoaded({ force = false } = {}) {
@@ -7504,18 +7670,33 @@ async function ensureModDatabaseLoaded({ force = false } = {}) {
 async function ensureItemDatabaseLoaded({ force = false } = {}) {
   if (libraryMode.value !== "items") return;
   if (!backendReady.value) return;
-  // Keep an in-flight first page or continuation request alive when the user
-  // navigates away and returns before it finishes. Restarting it would clear
-  // the already accumulated rows and reset the virtual list's load state.
+  const refreshStaleRows = itemRowsStale;
+  const savedScrollTop = refreshStaleRows
+    ? Math.max(0, Number(
+      activeView.value === "mods" && libraryMode.value === "items" && modTableScrollTarget.value
+        ? modTableScrollTarget.value.scrollTop
+        : modLibraryScrollPositions.items
+    ) || 0)
+    : null;
+  // Reuse an active first-page load. Leaving the browser cancels its reads
+  // and clears loading, so returning can restart an interrupted first page.
   if (!force && (itemDatabase.loading || itemDatabase.loadingMore)) return;
-  if (!force && itemDatabase.checked && itemDatabase.exists && itemRows.value.length > 0) {
+  if (!force && !refreshStaleRows && itemDatabase.checked && itemDatabase.exists && itemDatabase.loadedCount > 0) {
     await loadItemFilters();
     return;
   }
 
   const exists = await checkModDatabase();
   if (exists) {
-    await loadItemRows({ reset: true });
+    const rows = await loadItemRows({ reset: true, preserveViewport: refreshStaleRows });
+    if (refreshStaleRows && rows) {
+      itemRowsStale = false;
+      await nextTick();
+      modLibraryScrollPositions.items = savedScrollTop;
+      if (activeView.value === "mods" && libraryMode.value === "items" && modTableScrollTarget.value) {
+        restoreModTableScrollPosition("items");
+      }
+    }
     void loadItemFilters();
   }
 }
@@ -7571,9 +7752,9 @@ async function restoreSelectedItemAfterRefresh(snapshot) {
 
   let target = itemRows.value.find((row) => itemMatchesRefreshSnapshot(row, snapshot));
   while (!target && itemDatabase.hasMore) {
-    const loadedCount = itemRows.value.length;
+    const loadedCount = itemDatabase.loadedCount;
     await loadItemRows();
-    if (itemRows.value.length === loadedCount) break;
+    if (itemDatabase.loadedCount === loadedCount) break;
     target = itemRows.value.find((row) => itemMatchesRefreshSnapshot(row, snapshot));
   }
   if (target && !selectedItem.value) {
@@ -7594,24 +7775,19 @@ async function refreshModDatabaseList() {
 
 function handleModTableScroll(event) {
   const target = event.currentTarget;
-  const remaining = target.scrollHeight - target.scrollTop - target.clientHeight;
   if (modTableLocateInProgress) return;
-  // Start item requests before the user reaches the absolute end so the
-  // network/database work can overlap with the last visible rows.
-  const preloadDistance = libraryMode.value === "items" ? 480 : 160;
-  if (libraryMode.value === "items" && target.scrollTop <= preloadDistance) {
-    void loadItemRows({ direction: "previous" });
-  }
-  if (remaining >= preloadDistance) return;
-
-  if (libraryMode.value === "items") {
-    loadItemRows();
-  } else if (libraryMode.value === "mods") {
-    loadModRows();
+  if (libraryMode.value === "mods") {
+    const remaining = target.scrollHeight - target.scrollTop - target.clientHeight;
+    if (remaining < 160) {
+      loadModRows();
+    }
   }
 }
 
 function applyGameDir(selected) {
+  cardListRequestId += 1;
+  clothesListRequestId += 1;
+  sceneListRequestId += 1;
   window.clearTimeout(clothesIndexRetryTimer);
   clothesIndexRetryTimer = 0;
   window.clearTimeout(clothesTreeRefreshTimer);
@@ -7630,14 +7806,22 @@ function applyGameDir(selected) {
   itemDatabase.exists = false;
   itemDatabase.offset = 0;
   itemDatabase.pageOffset = 0;
+  itemDatabase.total = 0;
+  itemDatabase.loadedCount = 0;
+  itemDatabase.prefetching = false;
   itemDatabase.loadingPrevious = false;
+  itemRowsRequestSeq += 1;
+  itemPrefetchEpoch += 1;
+  itemLoadedPages.clear();
+  cancelAllItemPageRequests();
+  itemRows.value = [];
   zipmodAuthors.value = [];
   itemFilterAuthors.value = [];
   itemFilterKinds.value = [];
+  cardLibrary.loading = false;
   selectedCardFolder.value = "";
   clothesLibrary.checked = false;
   clothesLibrary.loading = false;
-  clothesLibrary.loadingMore = false;
   clothesLibrary.detailLoading = false;
   clothesLibrary.error = "";
   clothesLibrary.validGameDir = false;
@@ -7645,8 +7829,6 @@ function applyGameDir(selected) {
   clothesLibrary.total = null;
   clothesLibrary.indexing = false;
   clothesLibrary.treeIndexing = false;
-  clothesLibrary.nextOffset = 0;
-  clothesLibrary.hasMore = false;
   resetClothesTree();
   clothesCards.value = [];
   selectedClothesFolder.value = "";
@@ -7655,14 +7837,11 @@ function applyGameDir(selected) {
   clothesSideMode.value = "tree";
   sceneLibrary.checked = false;
   sceneLibrary.loading = false;
-  sceneLibrary.loadingMore = false;
   sceneLibrary.detailLoading = false;
   sceneLibrary.error = "";
   sceneLibrary.validGameDir = false;
   sceneLibrary.root = "";
   sceneLibrary.total = null;
-  sceneLibrary.nextOffset = 0;
-  sceneLibrary.hasMore = false;
   resetSceneTree();
   sceneCards.value = [];
   selectedSceneFolder.value = "";
@@ -7698,7 +7877,10 @@ async function ensureGamePlugins(gameDir = paths.gameDir) {
       if (updated > 0) changes.push(`更新 ${updated} 个`);
       log(`[Plugins] 已${changes.join("、")} Star Manager 插件到 ${result.destination_dir}（保留现有启用/禁用状态）`);
     } else {
-      log("[Plugins] Star Manager 三个插件版本均一致（保留现有启用/禁用状态）");
+      log("[Plugins] Star Manager 内置插件版本均一致（保留现有启用/禁用状态）");
+    }
+    if (result.config_updated) {
+      log(`[Plugins] 已同步缩略图插件数据库路径：${result.database_path}`);
     }
     return result;
   } catch (error) {
@@ -7725,18 +7907,7 @@ async function loadStartPluginSettings(gameDir = paths.gameDir) {
     if (!pluginResult?.ok) throw new Error(pluginResult?.error || "插件状态读取失败");
     if (!specialResult?.ok) throw new Error(specialResult?.error || "特殊设置读取失败");
     const files = Array.isArray(pluginResult.data?.items) ? pluginResult.data.items : [];
-    const byPath = new Map(files.map((item) => [pluginPathIdentity(item.relative_path), item]));
-    const pluginItems = START_PLUGIN_DEFINITIONS.map((definition) => {
-      const item = byPath.get(pluginPathIdentity(definition.relativePath));
-      return {
-        ...definition,
-        kind: "plugin",
-        installed: Boolean(item),
-        enabled: Boolean(item?.enabled),
-        actualPath: item?.relative_path || definition.relativePath,
-        busy: false
-      };
-    });
+    const pluginItems = resolveStartPlugins(files);
     const specialByKey = new Map((Array.isArray(specialResult.data?.items) ? specialResult.data.items : []).map((item) => [item.key, item]));
     const specialItems = START_SPECIAL_SETTING_DEFINITIONS.map((definition) => {
       const item = specialByKey.get(definition.key);
@@ -7778,7 +7949,7 @@ async function loadPluginStats(gameDir = paths.gameDir) {
 }
 
 async function toggleStartPlugin(plugin) {
-  if (!plugin?.installed || plugin.busy || !paths.gameDir) return;
+  if (!plugin?.installed || plugin.itemError || plugin.busy || !paths.gameDir) return;
   const enabled = !plugin.enabled;
   plugin.busy = true;
   startPluginSettings.error = "";
@@ -7863,6 +8034,7 @@ async function saveAppSettings(options = {}) {
     .then(async () => {
       const result = await window.desktopApi?.saveSettings?.({
         gameDir: paths.gameDir,
+        auxiliaryModDirs: options.auxiliaryModDirs ?? [...managerSettings.auxiliaryModDirs],
         inputDir: paths.inputDir,
         outputDir: paths.outputDir,
         directoryShortcuts: serializeDirectoryShortcuts(),
@@ -7882,6 +8054,10 @@ async function saveAppSettings(options = {}) {
         checkDatabaseChangesOnStartup: managerSettings.checkDatabaseChangesOnStartup,
         databaseWorkerCount: managerSettings.databaseWorkerCount,
         wallpaperPath: managerSettings.wallpaperPath,
+        startCoverPath: managerSettings.startCoverPath,
+        uiFontFamily: managerSettings.uiFontFamily,
+        uiFontFile: managerSettings.uiFontFile,
+        uiFontLabel: managerSettings.uiFontLabel,
         wallpaperType: managerSettings.wallpaperType,
         wallpaperAudioEnabled: managerSettings.wallpaperAudioEnabled,
         clearSb3UtilityExecutablePath: options.clearSb3UtilityExecutablePath === true
@@ -7913,11 +8089,28 @@ async function loadAppSettingsInternal({ loadBackendData = true } = {}) {
     cardLoadPrompt.selected = Array.isArray(result.settings?.characterCardLoadOptions)
       ? CARD_LOAD_OPTIONS.map((option) => option.key).filter((optionKey) => result.settings.characterCardLoadOptions.includes(optionKey))
       : CARD_LOAD_OPTIONS.map((option) => option.key);
-    managerSettings.startupView = result.settings?.startupView || "start";
+    const startupView = result.settings?.startupView;
+    managerSettings.startupView = Object.hasOwn(pageComponents, startupView) ? startupView : "start";
+    managerSettings.uiFontFamily = result.settings?.uiFontFamily || DEFAULT_UI_FONT;
+    managerSettings.uiFontFile = result.settings?.uiFontFile || "";
+    managerSettings.uiFontLabel = result.settings?.uiFontLabel || "";
+    Object.assign(interfaceFontDraft, {
+      uiFontFamily: managerSettings.uiFontFile ? managerSettings.uiFontFamily : DEFAULT_UI_FONT,
+      uiFontFile: managerSettings.uiFontFile,
+      uiFontLabel: managerSettings.uiFontLabel
+    });
+    try {
+      await applyInterfaceFont(managerSettings);
+    } catch (error) {
+      await applyInterfaceFont({ uiFontFamily: DEFAULT_UI_FONT });
+      interfaceFontNotice.type = "error";
+      interfaceFontNotice.message = `字体无法加载，已使用默认字体。请重新导入或选择系统字体：${error.message}`;
+    }
     managerSettings.favoriteCardTheme = ["gold", "neon", "sakura", "obsidian"].includes(result.settings?.favoriteCardTheme)
       ? result.settings.favoriteCardTheme
       : "gold";
     managerSettings.checkDatabaseChangesOnStartup = result.settings?.checkDatabaseChangesOnStartup !== false;
+    managerSettings.auxiliaryModDirs = result.settings?.auxiliaryModDirs || [];
     managerSettings.databaseWorkerLimit = Math.max(
       1,
       Number(result.settings?.databaseWorkerLimit) || 1
@@ -7935,6 +8128,7 @@ async function loadAppSettingsInternal({ loadBackendData = true } = {}) {
     resetWallpaperRetryState();
     wallpaperLoadFailed.value = false;
     managerSettings.wallpaperPath = result.settings?.wallpaperPath || "";
+    managerSettings.startCoverPath = result.settings?.startCoverPath || "";
     managerSettings.wallpaperType = result.settings?.wallpaperType || "";
     managerSettings.wallpaperAudioEnabled = result.settings?.wallpaperAudioEnabled === true;
     if (
@@ -7961,15 +8155,17 @@ async function loadAppSettingsInternal({ loadBackendData = true } = {}) {
     if (!loadBackendData) return;
     log(`[Settings] 已读取游戏目录：${gameDir}`);
     await measureStep("check_game_dir task", () => validateGameDir());
-    await measureStep("ensureGamePlugins after settings", () => ensureGamePlugins(gameDir));
-    await measureStep("loadStartPluginSettings after settings", () => loadStartPluginSettings(gameDir));
-    await measureStep("refreshWorkbenchProjects after settings", () => refreshWorkbenchProjects({ persist: true }));
-    await measureStep("loadGameSetup after settings", () => loadGameSetup());
-    await measureStep("loadCardTree after settings", () => loadCardTree());
     await Promise.all([
+      (async () => {
+        await measureStep("ensureGamePlugins after settings", () => ensureGamePlugins(gameDir));
+        await measureStep("loadStartPluginSettings after settings", () => loadStartPluginSettings(gameDir));
+        await measureStep("loadPluginStats after settings", () => loadPluginStats(gameDir));
+      })(),
+      measureStep("refreshWorkbenchProjects after settings", () => refreshWorkbenchProjects({ persist: true })),
+      measureStep("loadGameSetup after settings", () => loadGameSetup()),
+      measureStep("loadCardTree after settings", () => loadCardTree()),
       measureStep("loadClothesTree after settings", () => ensureClothesLibraryLoaded()),
-      measureStep("loadSceneTree after settings", () => ensureSceneLibraryLoaded()),
-      measureStep("loadPluginStats after settings", () => loadPluginStats(gameDir))
+      measureStep("loadSceneTree after settings", () => ensureSceneLibraryLoaded())
     ]);
     if (managerSettings.checkDatabaseChangesOnStartup) {
       await measureStep("checkStartupDatabaseChanges", () => checkStartupDatabaseChanges());
@@ -8003,6 +8199,40 @@ async function loadAppSettings(options = {}) {
   })();
   appSettingsLoadPromise = operation;
   return operation;
+}
+
+async function saveStartCoverPath(nextPath) {
+  const previousPath = managerSettings.startCoverPath;
+  const previousLoadFailed = startCoverLoadFailed.value;
+  managerSettings.startCoverPath = nextPath;
+  await nextTick();
+  startCoverLoadFailed.value = false;
+  try {
+    const result = await saveAppSettings();
+    if (!result?.ok) throw new Error(result?.error || "未知错误");
+    settingsNotice.type = "success";
+    settingsNotice.message = nextPath ? "封面已保存" : "已恢复默认封面";
+  } catch (error) {
+    managerSettings.startCoverPath = previousPath;
+    await nextTick();
+    startCoverLoadFailed.value = previousLoadFailed;
+    settingsNotice.type = "error";
+    settingsNotice.message = `保存失败：${error.message}`;
+  }
+}
+
+async function selectStartCover() {
+  try {
+    const selected = await window.desktopApi?.selectImageFile?.("选择开始页封面", managerSettings.startCoverPath);
+    if (selected) await saveStartCoverPath(selected);
+  } catch (error) {
+    settingsNotice.type = "error";
+    settingsNotice.message = `选择失败：${error.message}`;
+  }
+}
+
+function clearStartCover() {
+  return saveStartCoverPath("");
 }
 
 async function selectWallpaper() {
@@ -8040,6 +8270,55 @@ async function updateManagerSetting(key, value) {
   settingsNotice.message = result?.ok ? "设置已保存" : `保存失败：${result?.error || "未知错误"}`;
 }
 
+function selectInterfaceSystemFont(family) {
+  if (interfaceFontBusy.value || family !== DEFAULT_UI_FONT) return;
+  Object.assign(interfaceFontDraft, { uiFontFamily: family, uiFontFile: "", uiFontLabel: "" });
+  interfaceFontNotice.type = "";
+  interfaceFontNotice.message = "";
+}
+
+async function applySelectedInterfaceFont() {
+  if (interfaceFontBusy.value || !interfaceFontDirty.value) return;
+  interfaceFontBusy.value = true;
+  const next = { ...interfaceFontDraft };
+  const previous = {
+    uiFontFamily: managerSettings.uiFontFamily,
+    uiFontFile: managerSettings.uiFontFile,
+    uiFontLabel: managerSettings.uiFontLabel
+  };
+  try {
+    await applyInterfaceFont(next);
+    Object.assign(managerSettings, next);
+    const result = await saveAppSettings();
+    if (!result?.ok) throw new Error(result?.error || "设置保存失败");
+    interfaceFontNotice.type = "success";
+    interfaceFontNotice.message = "字体已应用并保存";
+  } catch (error) {
+    Object.assign(managerSettings, previous);
+    try { await applyInterfaceFont(previous); } catch { await applyInterfaceFont({ uiFontFamily: DEFAULT_UI_FONT }); }
+    interfaceFontNotice.type = "error";
+    interfaceFontNotice.message = `字体未更改：${error.message}`;
+  } finally {
+    interfaceFontBusy.value = false;
+  }
+}
+
+async function importInterfaceFont() {
+  if (interfaceFontBusy.value) return;
+  interfaceFontBusy.value = true;
+  try {
+    const result = await window.desktopApi?.importInterfaceFont?.();
+    if (result?.canceled) return;
+    if (!result?.ok) throw new Error(result?.error || "字体导入不可用");
+    Object.assign(interfaceFontDraft, result.font);
+    interfaceFontNotice.type = "";
+    interfaceFontNotice.message = "";
+  } catch (error) {
+    interfaceFontNotice.type = "error";
+    interfaceFontNotice.message = `导入失败：${error.message}`;
+  } finally { interfaceFontBusy.value = false; }
+}
+
 async function updateDatabaseWorkerCount(value) {
   const requested = Number(value);
   const limit = Math.max(1, Number(managerSettings.databaseWorkerLimit) || 1);
@@ -8073,6 +8352,49 @@ async function selectSettingsDirectory(kind) {
   const result = await saveAppSettings();
   settingsNotice.type = result?.ok ? "success" : "error";
   settingsNotice.message = result?.ok ? "默认目录已更新" : `保存失败：${result?.error || "未知错误"}`;
+}
+
+async function updateAuxiliaryModDirectories(removeDirectory = "") {
+  if (auxiliaryModDirectory.busy || isBusy.value) return;
+  auxiliaryModDirectory.busy = true;
+  auxiliaryModDirectory.message = "";
+  auxiliaryModDirectory.error = "";
+  try {
+    const currentDirectories = managerSettings.auxiliaryModDirs;
+    let directories;
+    if (removeDirectory) {
+      directories = currentDirectories.filter((directory) => directory !== removeDirectory);
+    } else {
+      const selected = await window.desktopApi?.selectDirectories?.(
+        "选择附属模组目录", currentDirectories.at(-1)
+      );
+      if (!selected?.length) return;
+      directories = [...new Set([...currentDirectories, ...selected])];
+    }
+    if (directories.length === currentDirectories.length) return;
+    const saved = await saveAppSettings({ auxiliaryModDirs: directories });
+    if (!saved?.ok) {
+      auxiliaryModDirectory.error = `保存失败：${saved?.error || "未知错误"}`;
+      return;
+    }
+    managerSettings.auxiliaryModDirs = saved.settings?.auxiliaryModDirs ?? directories;
+    if (managerSettings.auxiliaryModDirs.length === currentDirectories.length) return;
+    if (gameDirStatus.value !== "目录有效") {
+      auxiliaryModDirectory.message = "已保存，选择有效的 HS2 目录后可建库";
+      return;
+    }
+    auxiliaryModDirectory.message = "已保存，正在更新数据库";
+    const task = await buildModDatabase();
+    auxiliaryModDirectory.message = task?.status === "completed" ? "数据库已更新" : "";
+    if (task?.status !== "completed") {
+      auxiliaryModDirectory.error = task?.error || "数据库更新未完成，可点击重建数据库重试";
+    }
+  } catch (error) {
+    auxiliaryModDirectory.message = "";
+    auxiliaryModDirectory.error = error.message;
+  } finally {
+    auxiliaryModDirectory.busy = false;
+  }
 }
 
 async function saveDefaultOutputDirectory(directoryPath) {
@@ -8361,6 +8683,7 @@ function buildPayload(overrides = {}) {
     game_dir: String(paths.gameDir || ""),
     input_dir: String(paths.inputDir || ""),
     output_dir: String(paths.outputDir || ""),
+    auxiliary_mod_dirs: [...managerSettings.auxiliaryModDirs],
     card_paths: Array.from(selectedCards.value),
     zipmod_extract_mode: String(extractMode.value || "copy"),
     ...overrides
@@ -8378,7 +8701,10 @@ const DATABASE_WORKER_TASK_TYPES = new Set([
 
 function buildTaskPayload(type, overrides = {}) {
   const taskOverrides = DATABASE_WORKER_TASK_TYPES.has(type)
-    ? { worker_count: managerSettings.databaseWorkerCount, ...overrides }
+    ? {
+        worker_count: managerSettings.databaseWorkerCount,
+        ...overrides
+      }
     : overrides;
   return buildPayload(taskOverrides);
 }
@@ -8386,24 +8712,11 @@ function buildTaskPayload(type, overrides = {}) {
 function applyTask(task, submissionOrder = null) {
   rememberTask(task, submissionOrder);
   if (task.task_type === "download_card_missing_mods") {
+    applyRemoteModProgress(cardDependencyRemote, task);
     const guids = cardDependencyRemote.taskGuids[task.id] || [];
     if (guids.length) {
       const taskProgress = Math.max(0, Math.min(100, Number(task.progress || 0)));
       const taskPhaseProgress = Math.max(0, Math.min(100, Number(task.phase_progress || 0)));
-      const nextProgress = { ...cardDependencyRemote.progress };
-      const nextStatuses = { ...cardDependencyRemote.statuses };
-      for (const guid of guids) {
-        nextProgress[guid] = taskProgress;
-        nextStatuses[guid] = task.status;
-      }
-      cardDependencyRemote.progress = nextProgress;
-      cardDependencyRemote.statuses = nextStatuses;
-      cardDependencyRemote.phase = String(task.phase || "");
-      cardDependencyRemote.phaseProgress = taskPhaseProgress;
-      cardDependencyRemote.downloadSpeedBps = Math.max(0, Number(task.download_speed_bps || 0));
-      cardDependencyRemote.downloadedBytes = Math.max(0, Number(task.downloaded_bytes || 0));
-      cardDependencyRemote.totalBytes = Math.max(0, Number(task.total_bytes || 0));
-      cardDependencyRemote.currentFile = String(task.current_file || "");
       if (cardDependencyRemote.allTaskId === task.id) {
         cardDependencyRemote.allProgress = taskProgress;
         cardDependencyRemote.allStatus = task.status;
@@ -8481,6 +8794,7 @@ function applyTask(task, submissionOrder = null) {
       "bulk_export_zipmods",
       "bulk_organize_zipmods",
       "organize_all_zipmods_by_author",
+      "repack_zipmods_to_store",
       "bulk_repair_zipmods_unity3d",
       "bulk_repack_zipmods_unity3d_lzma",
       "bulk_cleanup_duplicate_zipmods",
@@ -8495,7 +8809,10 @@ function applyTask(task, submissionOrder = null) {
     const failureCount = Number(task.data?.failure_count || 0);
     if (failureCount > 0 && task.status === "completed") {
       const scope = task.task_type === "bulk_delete_character_cards" ? "Cards" : "Mods";
-      (task.data?.failures || []).slice(0, 5).forEach((failure) => log(`[${scope} Error] #${failure.id}: ${failure.error}`));
+      (task.data?.failures || []).slice(0, 5).forEach((failure) => {
+        const failureLabel = failure.path || failure.id || failure.guid || "item";
+        log(`[${scope} Error] ${failureLabel}: ${failure.error}`);
+      });
     }
     if (task.task_type === "bulk_cleanup_duplicate_zipmods" && task.status === "completed") {
       (task.data?.skipped || []).slice(0, 5).forEach((item) => {
@@ -8733,8 +9050,8 @@ async function buildModDatabase() {
     log("[Task Error] 请先选择有效 HS2 目录");
     return;
   }
-  taskHint.value = "准备重建数据库";
-  await submitTask("build_mod_database", { mode: "incremental" });
+  taskHint.value = modDatabase.requiresFullRebuild ? "准备全量重建数据库" : "准备重建数据库";
+  return await submitTask("build_mod_database", { mode: modDatabase.requiresFullRebuild ? "full" : "incremental" });
 }
 
 async function importExternalZipmods() {
@@ -8757,6 +9074,24 @@ function openOrganizeAllPrompt() {
   }
   organizeAllPrompt.error = "";
   organizeAllPrompt.open = true;
+}
+
+async function openStoreZipmodsPrompt() {
+  if (isBusy.value) return;
+  const gameDir = String(paths.gameDir || "").trim().replace(/[\\/]+$/g, "");
+  const defaultModsDir = gameDir ? `${gameDir}\\mods` : "";
+  const sourceDir = await window.desktopApi?.selectDirectory?.("选择模组目录", defaultModsDir);
+  if (!sourceDir) return;
+  storeZipmodsPrompt.sourceDir = sourceDir;
+  storeZipmodsPrompt.error = "";
+  storeZipmodsPrompt.open = true;
+}
+
+async function submitStoreZipmods() {
+  if (isBusy.value || !storeZipmodsPrompt.sourceDir) return;
+  storeZipmodsPrompt.open = false;
+  taskHint.value = "正在将模组转换为仅储存";
+  await submitTask("repack_zipmods_to_store", { source_dir: storeZipmodsPrompt.sourceDir });
 }
 
 async function submitOrganizeAllZipmods() {
@@ -9506,7 +9841,7 @@ async function submitBulkAddCharacterCardTags() {
           const failureCount = Number(task.data?.failure_count || 0);
           bulkCardTagPrompt.open = failureCount > 0;
           bulkCardTagPrompt.error = failureCount > 0
-            ? `已完成 ${task.data?.updated_count || 0} 张，${failureCount} 张添加失败；可查看运行日志。`
+            ? `已完成 ${task.data?.updated_count || 0} 张，${failureCount} 张添加失败；详情见 runtime/star-manager.log。`
             : "";
           log(`[Cards] ${task.data?.message || "批量人物卡标签添加完成"}`);
         } else {
@@ -9619,7 +9954,9 @@ function countMissingCardMods(dependencies) {
   let unresolvedWithoutMod = 0;
   for (const dependency of dependencies || []) {
     if (dependency?.matched) continue;
-    const modId = normalizeCardDependencyGuid(dependency);
+    const modId = dependency?.resource_guid
+      ? `uncensor:${String(dependency.resource_guid).toLowerCase()}`
+      : normalizeCardDependencyGuid(dependency);
     if (modId) modIds.add(modId);
     else unresolvedWithoutMod += 1;
   }
@@ -9655,20 +9992,17 @@ function registerCardDependencyDownloadTask(task, guids, { all = false } = {}) {
   const nextTaskIds = { ...cardDependencyRemote.taskIds };
   const nextProgress = { ...cardDependencyRemote.progress };
   const nextStatuses = { ...cardDependencyRemote.statuses };
+  const nextTransfers = { ...cardDependencyRemote.transfers };
   for (const guid of normalizedGuids) {
     nextTaskIds[guid] = taskId;
-    nextProgress[guid] = Number(task?.progress || 0);
+    delete nextTransfers[guid];
+    nextProgress[guid] = 0;
     nextStatuses[guid] = task?.status || "queued";
   }
   cardDependencyRemote.taskIds = nextTaskIds;
+  cardDependencyRemote.transfers = nextTransfers;
   cardDependencyRemote.progress = nextProgress;
   cardDependencyRemote.statuses = nextStatuses;
-  cardDependencyRemote.phase = String(task?.phase || "preparing");
-  cardDependencyRemote.phaseProgress = Math.max(0, Math.min(100, Number(task?.phase_progress || 0)));
-  cardDependencyRemote.downloadSpeedBps = Math.max(0, Number(task?.download_speed_bps || 0));
-  cardDependencyRemote.downloadedBytes = Math.max(0, Number(task?.downloaded_bytes || 0));
-  cardDependencyRemote.totalBytes = Math.max(0, Number(task?.total_bytes || 0));
-  cardDependencyRemote.currentFile = String(task?.current_file || "");
   if (all) {
     cardDependencyRemote.allTaskId = taskId;
     cardDependencyRemote.allProgress = Number(task?.progress || 0);
@@ -9690,8 +10024,11 @@ function clearCardDependencyDownloadTask(taskId, guids) {
   const nextProgress = { ...cardDependencyRemote.progress };
   const nextStatuses = { ...cardDependencyRemote.statuses };
   const nextBusy = { ...cardDependencyRemote.busyGuids };
+  const nextTransfers = { ...cardDependencyRemote.transfers };
   for (const guid of normalizedGuids) {
-    if (nextTaskIds[guid] === normalizedTaskId) delete nextTaskIds[guid];
+    if (nextTaskIds[guid] !== normalizedTaskId) continue;
+    delete nextTaskIds[guid];
+    delete nextTransfers[guid];
     delete nextProgress[guid];
     delete nextStatuses[guid];
     delete nextBusy[guid];
@@ -9703,6 +10040,7 @@ function clearCardDependencyDownloadTask(taskId, guids) {
   cardDependencyRemote.progress = nextProgress;
   cardDependencyRemote.statuses = nextStatuses;
   cardDependencyRemote.busyGuids = nextBusy;
+  cardDependencyRemote.transfers = nextTransfers;
   if (cardDependencyRemote.allTaskId === normalizedTaskId) {
     cardDependencyRemote.allTaskId = "";
     cardDependencyRemote.allProgress = 0;
@@ -9714,14 +10052,6 @@ function clearCardDependencyDownloadTask(taskId, guids) {
     cardDependencyRemote.allTotalBytes = 0;
     cardDependencyRemote.allCurrentFile = "";
     cardDependencyRemote.installingAll = false;
-  }
-  if (!Object.keys(nextTaskIds).length) {
-    cardDependencyRemote.phase = "";
-    cardDependencyRemote.phaseProgress = 0;
-    cardDependencyRemote.downloadSpeedBps = 0;
-    cardDependencyRemote.downloadedBytes = 0;
-    cardDependencyRemote.totalBytes = 0;
-    cardDependencyRemote.currentFile = "";
   }
 }
 
@@ -9888,18 +10218,7 @@ function formatDownloadedBytes(bytes) {
 
 function cardDependencyInlineProgress(dependency) {
   const guid = normalizeCardDependencyGuid(dependency);
-  if (!guid || !cardDependencyRemote.taskIds[guid]) return null;
-  const phaseValue = String(cardDependencyRemote.phase || "");
-  const phase = phaseValue === "preparing" || !phaseValue ? "download" : phaseValue;
-  if (!["download", "install"].includes(phase)) return null;
-  const phaseProgress = Math.max(0, Math.min(100, Number(cardDependencyRemote.phaseProgress || 0)));
-  return {
-    phase,
-    downloadProgress: phase === "download" ? phaseProgress : 100,
-    installProgress: phase === "install" ? phaseProgress : (phase === "completed" ? 100 : 0),
-    downloadedBytes: Math.max(0, Number(cardDependencyRemote.downloadedBytes || 0)),
-    totalBytes: Math.max(0, Number(cardDependencyRemote.totalBytes || 0))
-  };
+  return remoteModInlineProgress(cardDependencyRemote, guid);
 }
 
 async function loadCardDependencyRemoteCandidates(targetPath, dependencies, { scene = false, clothes = false } = {}) {
@@ -10308,14 +10627,9 @@ function resetCardFilterSelectionState() {
   cardDependencyRemote.installingAll = false;
   cardDependencyRemote.taskIds = {};
   cardDependencyRemote.taskGuids = {};
+  cardDependencyRemote.transfers = {};
   cardDependencyRemote.progress = {};
   cardDependencyRemote.statuses = {};
-  cardDependencyRemote.phase = "";
-  cardDependencyRemote.phaseProgress = 0;
-  cardDependencyRemote.downloadSpeedBps = 0;
-  cardDependencyRemote.downloadedBytes = 0;
-  cardDependencyRemote.totalBytes = 0;
-  cardDependencyRemote.currentFile = "";
   cardDependencyRemote.allTaskId = "";
   cardDependencyRemote.allProgress = 0;
   cardDependencyRemote.allStatus = "";
@@ -10486,7 +10800,8 @@ async function exportSelectedCardPortablePackage() {
           portablePackageNotice.message = task.error || "便携依赖包生成失败";
           return;
         }
-        const missingCount = task.data?.missing_mod_ids?.length || 0;
+        const missingCount = (task.data?.missing_mod_ids?.length || 0)
+          + (task.data?.missing_uncensor_guids?.length || 0);
         const failureCount = task.data?.failure_count || 0;
         const issueHint = missingCount || failureCount
           ? `，${missingCount} 个依赖缺失，${failureCount} 个文件复制失败`
@@ -10583,11 +10898,6 @@ async function saveSetup() {
   }
 }
 
-function clearLogs() {
-  logs.value = [];
-  seenTaskMessages.value = new Set();
-}
-
 function formatTrashDate(value) {
   const date = new Date(value || "");
   if (Number.isNaN(date.getTime())) return "时间未知";
@@ -10626,7 +10936,10 @@ async function retryPendingDeletes() {
       ? `已继续完成 ${result.completed_count} 个删除请求${result.waiting_count ? `，仍有 ${result.waiting_count} 个文件被占用` : ""}`
       : `仍有 ${result.waiting_count || pendingDeleteEntries.value.length} 个删除请求等待文件解除占用`;
     await loadTrash();
-    if (result.completed_count) await refreshModDatabaseList();
+    if (result.completed_count) {
+      invalidateItemBrowserRows();
+      await refreshModDatabaseList();
+    }
   } catch (error) {
     trashError.value = error.message;
   } finally {
@@ -10667,7 +10980,11 @@ async function restoreTrash(item) {
   trashNotice.value = "";
   try {
     const restoreRoute = `/trash/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.id)}/restore`;
-    let result = await window.desktopApi?.backendRequest?.(restoreRoute, { method: "POST" });
+    const options = {
+      method: "POST",
+      body: { game_dir: paths.gameDir, auxiliary_mod_dirs: [...managerSettings.auxiliaryModDirs] }
+    };
+    let result = await window.desktopApi?.backendRequest?.(restoreRoute, options);
     if (!result?.ok) {
       if (result?.stale) {
         // The list can be a stale filesystem snapshot while the backend is changing over.
@@ -10677,7 +10994,7 @@ async function restoreTrash(item) {
           (entry) => entry.kind === item.kind && entry.id === item.id && entry.can_restore
         );
         if (refreshedItem) {
-          result = await window.desktopApi?.backendRequest?.(restoreRoute, { method: "POST" });
+          result = await window.desktopApi?.backendRequest?.(restoreRoute, options);
         }
       }
     }
@@ -10775,10 +11092,6 @@ async function emptyTrash() {
 
 onMounted(() => {
   const startedAt = performance.now();
-  removeStartupLogListener = window.desktopApi?.onStartupLog?.((payload) => {
-    const message = String(payload?.message || "").trim();
-    if (message) log(message);
-  });
   log("Ready.");
   log("[Mode] zipmod extract mode: Copy");
   log("[Backend] Python backend checking.");
@@ -10805,8 +11118,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  removeStartupLogListener?.();
-  removeStartupLogListener = null;
+  cancelAllItemPageRequests();
   stopBackendRetry();
   stopCurrentGameStatePolling();
   clearCardRatingPulse();
@@ -10826,14 +11138,28 @@ const appCtx = reactive({
   selectedTask,
   openTaskDetails,
   managerSettings,
+  interfaceFontDraft,
+  interfaceFontDirty,
   databaseWorkerOptions,
+  auxiliaryModDirectory,
+  updateAuxiliaryModDirectories,
   formatAchievementProgress,
   loadAchievements,
   resetAchievementHistory,
   updateAchievementPreference,
   updateManagerSetting,
+  interfaceFontBusy,
+  interfaceFontNotice,
+  selectInterfaceSystemFont,
+  applySelectedInterfaceFont,
+  importInterfaceFont,
   updateDatabaseWorkerCount,
   wallpaperSource,
+  startCoverSource,
+  startCoverLoadFailed,
+  handleStartCoverError,
+  selectStartCover,
+  clearStartCover,
   wallpaperIsVideo,
   selectWallpaper,
   clearWallpaper,
@@ -10849,6 +11175,8 @@ const appCtx = reactive({
   badgeClass,
   buildModDatabase,
   importExternalZipmods,
+  openStoreZipmodsPrompt,
+  submitStoreZipmods,
   openOrganizeAllPrompt,
   duplicateClothingPrompt,
   backendAssetUrl,
@@ -10913,8 +11241,6 @@ const appCtx = reactive({
   refreshCurrentCardFolder,
   cardFolders,
   cardLibrary,
-  loadMoreCharacterCards,
-  handleCharacterCardGridScroll,
   clothesLibrary,
   clothesFolders,
   clothesCards,
@@ -10931,8 +11257,6 @@ const appCtx = reactive({
   loadClothesTree,
   refreshClothesCards,
   handleClothesCardClick,
-  loadMoreClothesCards,
-  handleClothesCardGridScroll,
   clothesSideMode,
   exportingSceneCharacters,
   sceneCharacterExportNotice,
@@ -10952,8 +11276,6 @@ const appCtx = reactive({
   loadSceneTree,
   refreshSceneCards,
   handleSceneCardClick,
-  loadMoreSceneCards,
-  handleSceneCardGridScroll,
   sceneSideMode,
   cardProfileEditor,
   cards,
@@ -10961,7 +11283,6 @@ const appCtx = reactive({
   checkModDatabase,
   cleaningDuplicateZipmods,
   cleanupDuplicateZipmods,
-  clearLogs,
   trashEntries,
   filteredTrashEntries,
   trashLoading,
@@ -11038,6 +11359,7 @@ const appCtx = reactive({
   importResultData,
   importResultGroups,
   importResultPrompt,
+  storeZipmodsPrompt,
   organizeAllPrompt,
   gameDirDisplay,
   gameDirStatus,
@@ -11064,17 +11386,17 @@ const appCtx = reactive({
   itemDatabaseEmpty,
   itemFilterKinds,
   itemFilters,
-  itemViewMode,
   itemKindLabel,
   itemKindOptions,
   loadItemFilters,
   workbenchItemCategoryOptions,
   isMapSceneItem,
+  isPoseModItem,
   isStudioItem,
   itemSupportsModelPreview,
   relatedItemCategoryLabel,
   itemRows,
-  itemTab,
+  ensureItemRowsRange,
   launchExecutable,
   libraryMode,
   loadItemRows,
@@ -11083,8 +11405,8 @@ const appCtx = reactive({
   loadGameSetup,
   locateAssemblyCurrentItem,
   locateSourceMod,
+  openItemSourceModInFolder,
   log,
-  logs,
   manifestEditor,
   missingThumbnailTargetItems,
   modAuthorFilterOpen,
@@ -11092,6 +11414,8 @@ const appCtx = reactive({
   modDatabase,
   modDatabaseEmpty,
   modFilters,
+  modSortFields,
+  setModSort,
   modRows,
   modTab,
   normalizeZipmodStatus,
@@ -11246,6 +11570,7 @@ const appCtx = reactive({
   selectedModItems,
   selectedModItemsError,
   selectedModItemsLoading,
+  selectedModUncensors,
   selectedModUnity3dDependencies,
   selectedModUnity3dDependenciesError,
   selectedModUnity3dDependenciesLoading,
@@ -11264,7 +11589,6 @@ const appCtx = reactive({
   openCardTagFilter,
   selectCardTagFilter,
   setDependencyUsageFilter,
-  setItemViewMode,
   setCardBrowserMode,
   setCardDependencyFilter,
   toggleCardFavoriteFilter,
@@ -11299,7 +11623,7 @@ const appCtx = reactive({
   thumbnailToolsPrompt,
   itemUnity3dFileName,
   visibleCards,
-  unity3dIssueFileName,
+  diagnosticFileName,
   unity3dIssueSolution,
   unity3dCompressionLabel,
   unity3dDependencyReadStatusLabel,
@@ -11332,6 +11656,7 @@ const appCtx = reactive({
 watch(activeView, (view, previousView) => {
   if (previousView === "mods" && view !== "mods") {
     captureModTableScrollPosition(libraryMode.value, modTableScrollTarget.value, { allowInactive: true });
+    cancelAllItemPageRequests();
   }
   if (view === "mods") {
     scheduleModTableScrollRestore();
@@ -11349,6 +11674,7 @@ watch(activeView, (view, previousView) => {
 }, { flush: "sync" });
 
 watch(libraryMode, (mode, previousMode) => {
+  if (previousMode === "items" && mode !== "items") cancelAllItemPageRequests();
   captureModTableScrollPosition(previousMode);
   scheduleModTableScrollRestore(mode);
 }, { flush: "sync" });
@@ -11397,6 +11723,7 @@ watch(backendStatus, (status, previousStatus) => {
 
 <template>
   <div class="app-shell">
+    <AppUpdateNotice />
     <div class="wallpaper-layer" :class="{ 'wallpaper-layer--media-pending': !wallpaperReady }" aria-hidden="true">
       <video
         v-if="wallpaperIsVideo"
@@ -11430,7 +11757,7 @@ watch(backendStatus, (status, previousStatus) => {
           v-for="view in views"
           :key="view.id"
           class="nav-entry"
-          :class="{ active: activeView === view.id, 'nav-entry--cards': view.id === 'characters' }"
+          :class="{ active: activeView === view.id, 'nav-entry--cards': view.id === 'characters', 'nav-entry--mods': view.id === 'mods' }"
         >
           <button
             class="nav-main-button"
@@ -11468,14 +11795,30 @@ watch(backendStatus, (status, previousStatus) => {
                   <path d="M6.5 8.5h11l-.7 11a1.7 1.7 0 0 1-1.7 1.5H8.9a1.7 1.7 0 0 1-1.7-1.5l-.7-11Z"></path>
                   <path d="M4 8.5h16M9 5h6l1 3.5H8L9 5ZM10 12v5M14 12v5"></path>
                 </g>
-                <g v-else>
-                  <path d="M6 3h9l3 3v15H6V3Z"></path>
-                  <path d="M15 3v4h4M9 11h6M9 15h6M9 19h4"></path>
-                </g>
               </svg>
             </span>
             <span>{{ view.label }}</span>
           </button>
+          <div v-if="view.id === 'mods'" class="nav-library-mode-actions" role="group" aria-label="模组浏览模式">
+            <button
+              class="nav-library-mode-button"
+              :class="{ active: libraryMode === 'mods' }"
+              type="button"
+              aria-label="mods"
+              title="模组浏览"
+              :aria-pressed="libraryMode === 'mods'"
+              @click="activeView = 'mods'; setLibraryMode('mods')"
+            ><img class="nav-library-mode-image" :src="modBrowserIcon" alt="" aria-hidden="true"></button>
+            <button
+              class="nav-library-mode-button"
+              :class="{ active: libraryMode === 'items' }"
+              type="button"
+              aria-label="items"
+              title="物品浏览"
+              :aria-pressed="libraryMode === 'items'"
+              @click="activeView = 'mods'; setLibraryMode('items')"
+            ><img class="nav-library-mode-image" :src="itemBrowserIcon" alt="" aria-hidden="true"></button>
+          </div>
           <div v-if="view.id === 'characters'" class="nav-card-type-actions" role="group" aria-label="卡片类型">
             <button
               class="nav-card-type-button"
@@ -11542,8 +11885,11 @@ watch(backendStatus, (status, previousStatus) => {
       </nav>
     </aside>
 
-    <main class="main" :class="{ 'overview-main': activeView === 'overview', 'mod-library-main': activeView === 'mods' && !isItemLibraryView, 'assembly-mode-main': assemblyUiActive, 'item-library-main': isItemLibraryView && !assemblyMode, 'character-library-main': activeView === 'characters', 'plugin-library-main': activeView === 'plugins', 'workbench-main': activeView === 'workbench', 'runtime-log-main': activeView === 'logs', 'settings-main': activeView === 'settings', 'trash-main': activeView === 'trash' }">
+    <main class="main" :class="{ 'overview-main': activeView === 'overview', 'mod-library-main': activeView === 'mods' && !isItemLibraryView, 'assembly-mode-main': assemblyUiActive, 'item-library-main': isItemLibraryView && !assemblyMode, 'character-library-main': activeView === 'characters', 'plugin-library-main': activeView === 'plugins', 'workbench-main': activeView === 'workbench', 'settings-main': activeView === 'settings', 'trash-main': activeView === 'trash' }">
       <header v-if="activeView === 'start' || isItemLibraryView" class="topbar" :class="{ 'assembly-topbar': assemblyUiActive, 'topbar-item-library': isItemLibraryView && !assemblyMode }">
+        <div v-if="isItemLibraryView && !assemblyUiActive" class="topbar-item-kind-heading">
+          <button type="button" class="topbar-kind-clear" :class="{ active: !itemFilters.kind }" @click="clearTopbarKindFilter">全部</button>
+        </div>
         <template v-if="assemblyUiActive">
           <div class="assembly-topbar-context">
             <div class="assembly-hero">
@@ -11630,7 +11976,7 @@ watch(backendStatus, (status, previousStatus) => {
           </div>
         </div>
 
-        <button class="system-status" type="button" @click="activeView = 'logs'">
+        <div class="system-status" role="status">
           <span class="status-main">
             <span class="status-title">{{ taskName }}</span>
             <span class="status-percent">{{ taskPercent }}</span>
@@ -11639,31 +11985,20 @@ watch(backendStatus, (status, previousStatus) => {
           <span class="status-meta">
             <span>{{ taskHint }}</span>
           </span>
-        </button>
+        </div>
 
         <div class="top-actions">
           <span class="badge" :class="backendReady ? 'ok' : 'danger'"><span class="dot"></span>Backend {{ backendStatus }}</span>
           <button
             type="button"
             :disabled="isBusy && activeAction === 'build_mod_database'"
+            :title="`数据库版本：${modDatabase.databaseVersion || '未标记'}；构建器版本：${modDatabase.builderVersion || '-'}`"
             @click="buildModDatabase"
-          >重建数据库</button>
+          >{{ modDatabase.requiresFullRebuild ? '全量重建数据库' : '重建数据库' }}</button>
         </div>
         </template>
         <template v-else-if="isItemLibraryView">
           <div class="topbar-item-kind-filter" aria-label="物品类别筛选">
-            <div class="topbar-item-kind-heading">
-              <button type="button" class="topbar-kind-clear" :class="{ active: !itemFilters.kind }" @click="clearTopbarKindFilter">全部 Kind</button>
-              <div class="item-view-switch" role="group" aria-label="物品视图">
-                <button type="button" :class="{ active: itemViewMode === 'table' }" :aria-pressed="itemViewMode === 'table'" title="表格视图" @click="setItemViewMode('table')">
-                  <span>表格</span>
-                </button>
-                <button type="button" :class="{ active: itemViewMode === 'compact' }" :aria-pressed="itemViewMode === 'compact'" title="紧凑缩略图视图" @click="setItemViewMode('compact')">
-                  <span>紧凑</span>
-                </button>
-              </div>
-            </div>
-
             <div v-if="itemKindLevel === 'categories'" class="topbar-kind-groups" role="navigation" aria-label="物品类别分区">
               <section
                 v-for="group in TOPBAR_KIND_GROUPS"
@@ -11719,7 +12054,7 @@ watch(backendStatus, (status, previousStatus) => {
 
       <section class="workspace" :class="{ 'start-workspace': activeView === 'start', 'item-library-workspace': isItemLibraryView && !assemblyMode }">
         <KeepAlive>
-          <component :is="activePageComponent" :ctx="appCtx" />
+          <WorkspacePage :key="activeView" :data-page="activeView" :page="activePageComponent" :ctx="appCtx" />
         </KeepAlive>
       </section>
 
@@ -11789,18 +12124,11 @@ watch(backendStatus, (status, previousStatus) => {
           <div class="prompt-panel organize-all-panel">
             <span class="risk-kicker">会移动游戏文件</span>
             <strong>按作者整理全部模组</strong>
-            <p class="subtext">将扫描并移动当前 <code>mods</code> 下的全部 zipmod，结构为 <code>mods/作者/模组.zipmod</code>。</p>
-            <dl class="organize-impact">
-              <div><dt>源路径</dt><dd>{{ paths.gameDir }}\mods</dd></div>
-              <div><dt>未知作者</dt><dd>归入“未知作者”目录</dd></div>
-              <div><dt>重名处理</dt><dd>自动编号，不覆盖已有文件</dd></div>
-              <div><dt>空目录</dt><dd>整理完成后自动删除</dd></div>
-              <div><dt>完成后</dt><dd>自动刷新模组数据库</dd></div>
-            </dl>
+            <p class="subtext">将递归扫描当前 <code>mods</code> 目录，按作者将 zipmod 移入 <code>mods/StandardEditionAuthor/作者/</code>，清理空目录并刷新模组数据库。</p>
             <div v-if="organizeAllPrompt.error" class="prompt-error">{{ organizeAllPrompt.error }}</div>
             <div class="prompt-actions">
               <button type="button" @click="organizeAllPrompt.open = false">取消</button>
-              <button type="button" class="danger-action" :disabled="isBusy" @click="submitOrganizeAllZipmods">确认整理当前 mods 目录</button>
+              <button type="button" class="danger-action" :disabled="isBusy" @click="submitOrganizeAllZipmods">确认</button>
             </div>
           </div>
         </div>
@@ -12161,13 +12489,13 @@ watch(backendStatus, (status, previousStatus) => {
           <div class="prompt-panel missing-item-panel">
             <div class="missing-item-panel-head">
               <div>
-                <strong>{{ missingItemPrompt.kind === 'mod' ? '模组缺失' : '物品缺失' }}</strong>
+                <strong>{{ missingItemPrompt.kind === 'uncensor' ? '解码模组缺失' : missingItemPrompt.kind === 'mod' ? '模组缺失' : '物品缺失' }}</strong>
               </div>
               <span class="missing-item-alert-mark">!</span>
             </div>
-            <p class="subtext">{{ missingItemPrompt.kind === 'mod' ? '当前场景卡依赖的模组没有在本地模组数据库中匹配到。' : '当前卡片依赖的物品没有在本地物品数据库中匹配到。' }}</p>
+            <p class="subtext">{{ missingItemPrompt.kind === 'uncensor' ? '本地模组中未匹配到人物卡保存的解码资源。' : missingItemPrompt.kind === 'mod' ? '当前场景卡依赖的模组没有在本地模组数据库中匹配到。' : '当前卡片依赖的物品没有在本地物品数据库中匹配到。' }}</p>
             <div class="prompt-note missing-item-note">
-              <span>{{ missingItemPrompt.kind === 'mod' ? '模组' : '物品' }}</span>
+              <span>{{ missingItemPrompt.kind === 'uncensor' ? '资源 GUID' : missingItemPrompt.kind === 'mod' ? '模组' : '物品' }}</span>
               <strong>{{ missingItemPrompt.name }}</strong>
             </div>
             <div v-if="missingItemPrompt.modId" class="prompt-note">

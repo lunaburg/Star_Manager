@@ -147,6 +147,10 @@
     "saynotomodchecker": "阻止或绕过游戏中的 ModChecker 模组检查流程，避免该检查干扰启动或运行。",
     "spaddplugin": "SPAddPlugin；配置文件提供了可调整的插件选项。",
     "spockbauruhs2girlsentrance": "HS2_GirlsEntrance，可配置Enabled、何时创建入场、何地播放动画。",
+    "starmanagercardmetadatabridge": "在游戏内覆盖保存人物卡时，保留原卡的收藏、标签等 Star Manager 信息。",
+    "starmanagercharactercarddirectorycache": "复用 Star Manager 的人物卡索引和预览，加快游戏内人物卡目录的打开速度。",
+    "starmanagergameitemprobe": "连接 Star Manager 与游戏，识别角色当前装配的物品，支持换装和加载人物卡。",
+    "starmanagerthumbnailcache": "复用 Star Manager 的物品缩略图缓存，加快角色编辑器中的物品图片加载。",
     "studiocameratweaks": "改进 Studio 相机物体的操作与控制功能。",
     "studioextramoveaxis": "Extra move axis in bottom right corner，可配置显示附加移动工具、使用选定的对象作为参考。"
   },

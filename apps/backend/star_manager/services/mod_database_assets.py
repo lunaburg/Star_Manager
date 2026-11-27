@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import lzma
+import os
 import re
 import shutil
 import sqlite3
@@ -17,17 +18,21 @@ import time
 import uuid
 import zipfile
 import zlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
+from star_manager.core.card_parser import UNCENSOR_RESOURCE_FIELDS
 from star_manager.core.runtime_paths import runtime_root
 from star_manager.services.mod_database_core import (
     CsvItem,
     DEFAULT_DB_PATH,
     DEFAULT_THUMBNAIL_DIR,
+    MOD_INDEX_GAME_DIR,
     ManifestData,
     STUDIO_ITEM_KIND,
     ThumbnailResult,
@@ -35,7 +40,10 @@ from star_manager.services.mod_database_core import (
     Unity3dStatus,
     VENDOR_DIR,
     ZipmodCandidate,
+    get_database_metadata,
     init_db,
+    parse_mod_types,
+    resolve_game_dir_from_zipmod,
     timestamp_to_utc,
     utc_now,
 )
@@ -206,20 +214,50 @@ def find_zipmods(
     return sorted(paths)
 
 
+def classify_manifest_mod_types(root: ET.Element) -> tuple[str, ...]:
+    keys = {child.tag for child in root}
+    types = []
+    if "KK_UncensorSelector" in keys:
+        types.append("uncensor")
+    if keys.intersection({"MaterialEditor", "AI_MaterialEditor", "HS2_MaterialEditor"}):
+        types.append("shader")
+    return tuple(types) or ("normal",)
+
+
+def is_studio_only_zipmod(zf: zipfile.ZipFile, names: set[str]) -> bool:
+    paths = [normalize_zip_path(name).lower() for name in names]
+    if not any(STUDIO_ITEM_LIST_PATTERN.match(path) or is_map_registration_csv(path) for path in paths):
+        return False
+    if any(path.startswith(GAME_MAPINFO_PREFIX) and path.endswith(".unity3d") for path in paths):
+        return False
+
+    has_registration = False
+    for item in iter_open_zip_csv_items(zf):
+        if item.parse_status != "ok" or item.kind not in {STUDIO_ITEM_KIND, MAP_SCENE_KIND}:
+            return False
+        if not item.main_ab or not item.main_data:
+            return False
+        has_registration = True
+    return has_registration
+
+
 def read_manifest(zipmod_path: Path) -> ManifestData:
     try:
         with zipfile.ZipFile(zipmod_path, "r") as zf:
             names = set(zf.namelist())
             if "manifest.xml" not in names:
-                return ManifestData("", "", "", "", "missing_manifest", "manifest.xml not found")
+                return ManifestData("", "", "", "", "missing_manifest", "manifest.xml not found", ())
             with zf.open("manifest.xml") as manifest_file:
                 root = ET.parse(manifest_file).getroot()
+            mod_types = classify_manifest_mod_types(root)
+            if mod_types == ("normal",) and is_studio_only_zipmod(zf, names):
+                mod_types = ("studio",)
     except ZIPMOD_READ_ERRORS as exc:
         if isinstance(exc, OSError) and not isinstance(exc, zipfile.BadZipFile):
-            return ManifestData("", "", "", "", "invalid_manifest", str(exc))
-        return ManifestData("", "", "", "", "read_error", f"bad zip file: {exc}")
+            return ManifestData("", "", "", "", "invalid_manifest", str(exc), ())
+        return ManifestData("", "", "", "", "read_error", f"bad zip file: {exc}", ())
     except ET.ParseError as exc:
-        return ManifestData("", "", "", "", "invalid_manifest", str(exc))
+        return ManifestData("", "", "", "", "invalid_manifest", str(exc), ())
 
     def text(name: str) -> str:
         element = root.find(name)
@@ -227,11 +265,11 @@ def read_manifest(zipmod_path: Path) -> ManifestData:
 
     guid = text("guid")
     if not guid:
-        return ManifestData("", text("name"), text("version"), text("author"), "invalid_manifest", "guid missing")
+        return ManifestData("", text("name"), text("version"), text("author"), "invalid_manifest", "guid missing", mod_types)
     author = text("author")
     if not author:
-        return ManifestData(guid, text("name"), text("version"), "", "ok", "")
-    return ManifestData(guid, text("name"), text("version"), author, "ok", "")
+        return ManifestData(guid, text("name"), text("version"), "", "ok", "", mod_types)
+    return ManifestData(guid, text("name"), text("version"), author, "ok", "", mod_types)
 
 
 def inspect_zipmod_archive(zipmod_path: Path) -> tuple[bool, str]:
@@ -266,6 +304,22 @@ def inspect_zipmod_archive(zipmod_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def uncensor_entries_from_manifest(root: ET.Element) -> list[dict[str, str]]:
+    entries = []
+    for selector in root.findall("KK_UncensorSelector"):
+        for entry in selector:
+            if entry.tag not in UNCENSOR_RESOURCE_FIELDS:
+                continue
+            guid = (entry.findtext("guid") or "").strip()
+            if guid:
+                entries.append({
+                    "role": entry.tag,
+                    "guid": guid,
+                    "name": (entry.findtext("displayName") or "").strip(),
+                })
+    return entries
+
+
 def _manifest_fields_from_root(root: ET.Element) -> list[dict[str, str]]:
     fields: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -288,7 +342,7 @@ def _manifest_fields_from_root(root: ET.Element) -> list[dict[str, str]]:
 def _zipmod_row_payload(conn: sqlite3.Connection, zipmod_id: int) -> dict:
     row = conn.execute(
         """
-        SELECT id, scan_status, name, author, version, item_count,
+        SELECT id, scan_status, name, author, version, item_count, mod_types_json,
                unity3d_status, unity3d_not_in_mod_count, unity3d_in_mod_count,
                unity3d_in_game_count, unity3d_other_mod_count,
                unity3d_missing_count, unity3d_error, unity3d_compression,
@@ -310,6 +364,7 @@ def _zipmod_row_payload(conn: sqlite3.Connection, zipmod_id: int) -> dict:
     return {
         "id": row["id"],
         "status": row["scan_status"],
+        "mod_types": list(parse_mod_types(row["mod_types_json"])),
         "name": row["name"] or row["file_name"],
         "author": row["author"] or "未知作者",
         "version": row["version"],
@@ -413,14 +468,15 @@ def upsert_zipmod(conn: sqlite3.Connection, candidate: ZipmodCandidate, now: str
         """
         INSERT INTO zipmods (
             guid, name, version, author, file_path, relative_path, file_name,
-            file_size, modified_at,
+            file_size, modified_at, mod_types_json,
             scan_status, scan_error, last_scanned_at, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(guid) DO UPDATE SET
             name = excluded.name,
             version = excluded.version,
             author = excluded.author,
+            mod_types_json = excluded.mod_types_json,
             file_path = excluded.file_path,
             relative_path = excluded.relative_path,
             file_name = excluded.file_name,
@@ -441,6 +497,7 @@ def upsert_zipmod(conn: sqlite3.Connection, candidate: ZipmodCandidate, now: str
             candidate.path.name,
             candidate.file_size,
             candidate.modified_at,
+            json.dumps(manifest.mod_types),
             manifest.scan_status,
             manifest.scan_error,
             now,
@@ -466,9 +523,10 @@ def replace_duplicate_records(
             """
             INSERT INTO duplicate_zipmods (
                 guid, primary_zipmod_id, file_path, relative_path, file_name,
-                version, author, file_size, modified_at, reason, created_at, updated_at
+                version, author, file_size, modified_at, reason, created_at, updated_at,
+                mod_types_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'duplicate_guid', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'duplicate_guid', ?, ?, ?)
             """,
             (
                 guid,
@@ -482,6 +540,7 @@ def replace_duplicate_records(
                 candidate.modified_at,
                 now,
                 now,
+                json.dumps(candidate.manifest.mod_types),
             ),
         )
         count += 1
@@ -498,11 +557,12 @@ def upsert_invalid_zipmod(conn: sqlite3.Connection, invalid: ZipmodCandidate, no
             unity3d_missing_count, unity3d_error, unity3d_compression,
             unity3d_uncompressed_count, unity3d_lzma_count, unity3d_lz4_count, unity3d_other_count,
             unity3d_unknown_count, scan_status, scan_error,
-            last_scanned_at, created_at, updated_at
+            last_scanned_at, created_at, updated_at, mod_types_json
         )
-        VALUES (?, '', '', '', ?, ?, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, '', '', 0, 0, 0, 0, 0, ?, ?, ?, ?, ?)
+        VALUES (?, '', '', '', ?, ?, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, '', '', 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(guid) DO UPDATE SET
             file_path = excluded.file_path,
+            mod_types_json = excluded.mod_types_json,
             relative_path = excluded.relative_path,
             file_name = excluded.file_name,
             file_size = excluded.file_size,
@@ -538,6 +598,7 @@ def upsert_invalid_zipmod(conn: sqlite3.Connection, invalid: ZipmodCandidate, no
             now,
             now,
             now,
+            json.dumps(invalid.manifest.mod_types),
         ),
     )
 
@@ -1550,6 +1611,52 @@ def inspect_unity3d_dependency_records(
     return records, counts
 
 
+def unreadable_unity3d_dependency_references(
+    item: CsvItem,
+    dependency_records: Iterable[dict[str, str]],
+) -> list[str]:
+    """Return CSV-referenced Unity3D paths that are present but unreadable."""
+
+    if item.parse_status != "ok":
+        return []
+
+    records_by_path = {
+        normalize_zip_path(str(record.get("resource_path") or "")).casefold(): record
+        for record in dependency_records
+        if normalize_zip_path(str(record.get("resource_path") or ""))
+    }
+    return [
+        reference
+        for reference in unity3d_reference_paths(item)
+        if (
+            (record := records_by_path.get(normalize_zip_path(reference).casefold())) is not None
+            and str(record.get("read_status") or "").casefold() == "unreadable"
+        )
+    ]
+
+
+def unreadable_unity3d_dependency_status(
+    item: CsvItem,
+    dependency_records: Iterable[dict[str, str]],
+) -> Unity3dStatus | None:
+    """Promote any present but unreadable referenced Unity3D to an item error."""
+
+    records = list(dependency_records)
+    unreadable = unreadable_unity3d_dependency_references(item, records)
+    if not unreadable:
+        return None
+    records_by_path = {
+        normalize_zip_path(str(record.get("resource_path") or "")).casefold(): record
+        for record in records
+        if normalize_zip_path(str(record.get("resource_path") or ""))
+    }
+    details = []
+    for reference in unreadable:
+        detail = str(records_by_path.get(normalize_zip_path(reference).casefold(), {}).get("read_error") or "").strip()
+        details.append(f"{reference}（{detail}）" if detail else reference)
+    return Unity3dStatus("error", "Unity3D 读取异常，请修复：" + "；".join(details))
+
+
 def thumbnail_cache_path(
     thumbnail_dir: Path, zipmod_guid: str, item_id: str, thumb_ab: str, thumb_tex: str
 ) -> Path:
@@ -1660,6 +1767,7 @@ def refresh_unity3d_provider_index(
     candidates: Iterable[ZipmodCandidate],
     now: str,
     force_full: bool = False,
+    scope_paths: Iterable[str] | None = None,
 ) -> tuple[dict[str, list[Unity3dProvider]], bool, set[str]]:
     """Refresh the archive-level Unity3D provider index incrementally."""
     candidate_list = list(candidates)
@@ -1668,11 +1776,13 @@ def refresh_unity3d_provider_index(
         str(row["zipmod_path"]): row
         for row in conn.execute("SELECT * FROM unity3d_provider_archives")
     }
+    scoped_paths = set(scope_paths) | current_paths if scope_paths is not None else None
+    previous_paths = set(existing) if scoped_paths is None else set(existing) & scoped_paths
     changed = False
     changed_resource_keys: set[str] = set()
-    if set(existing) != current_paths:
+    obsolete_paths = previous_paths - current_paths
+    if previous_paths != current_paths:
         changed = True
-        obsolete_paths = set(existing) - current_paths
         if obsolete_paths:
             placeholders = ", ".join("?" for _ in obsolete_paths)
             changed_resource_keys.update(
@@ -1764,7 +1874,12 @@ def refresh_unity3d_provider_index(
                 ),
             )
 
-    if current_paths:
+    if scoped_paths is not None:
+        conn.executemany(
+            "DELETE FROM unity3d_provider_archives WHERE zipmod_path = ?",
+            ((path,) for path in obsolete_paths),
+        )
+    elif current_paths:
         placeholders = ", ".join("?" for _ in current_paths)
         conn.execute(
             f"DELETE FROM unity3d_provider_archives WHERE zipmod_path NOT IN ({placeholders})",
@@ -2241,16 +2356,6 @@ def resolve_game_abdata_path(game_dir: Path, abdata_path: str) -> Path:
     return game_dir / "abdata" / normalized
 
 
-def resolve_game_dir_from_zipmod(file_path: str, relative_path: str) -> Path:
-    zipmod_path = Path(file_path).resolve()
-    relative_parent = Path(relative_path).parent
-    mods_dir = zipmod_path.parent
-    if str(relative_parent) not in {"", "."}:
-        for _part in relative_parent.parts:
-            mods_dir = mods_dir.parent
-    return mods_dir.parent
-
-
 def inspect_unity3d_status(
     game_dir: Path,
     zf: zipfile.ZipFile,
@@ -2351,7 +2456,7 @@ def summarize_zipmod_unity3d_status(conn: sqlite3.Connection, zipmod_id: int) ->
         row["unity3d_error"]
         for row in conn.execute(
             """
-            SELECT unity3d_error
+            SELECT DISTINCT unity3d_error
             FROM mod_items
             WHERE zipmod_id = ? AND unity3d_status IN ('missing', 'error') AND unity3d_error != ''
             ORDER BY id
@@ -2388,19 +2493,50 @@ def zipmod_unity3d_diagnostics(
         if zipmod is None:
             return {"ok": False, "error": f"Zipmod not found: {zipmod_id}"}
 
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"], conn=conn)
         issues_by_path: dict[str, dict] = {}
         provider_reference_count_cache: dict[tuple[str, str], int] = {}
+        has_unreadable_dependency = bool(
+            conn.execute(
+                """
+                SELECT 1
+                FROM zipmod_unity3d_dependencies
+                WHERE zipmod_id = ? AND read_status = 'unreadable'
+                LIMIT 1
+                """,
+                (zipmod_id,),
+            ).fetchone()
+        )
         item_rows = conn.execute(
             """
                SELECT id, item_id, name, kind, csv_path, main_manifest, main_ab, main_data,
                    tex_ab, thumb_ab, thumb_tex, unity3d_status, unity3d_source, unity3d_error
             FROM mod_items
-            WHERE zipmod_id = ? AND unity3d_status IN ('not_in_mod', 'in_game', 'missing', 'error')
+            WHERE zipmod_id = ?
+              AND (
+                  unity3d_status IN ('not_in_mod', 'in_game', 'missing', 'error')
+                  OR (? = 1 AND parse_status = 'ok')
+              )
             ORDER BY csv_path, item_id
             """,
-            (zipmod_id,),
+            (zipmod_id, int(has_unreadable_dependency)),
         ).fetchall()
+
+        dependency_records = [
+            {
+                "resource_path": row["resource_path"],
+                "read_status": row["read_status"],
+                "read_error": row["read_error"],
+            }
+            for row in conn.execute(
+                """
+                SELECT resource_path, read_status, read_error
+                FROM zipmod_unity3d_dependencies
+                WHERE zipmod_id = ?
+                """,
+                (zipmod_id,),
+            )
+        ]
 
         zipmod_path = Path(zipmod["file_path"])
         provider_index = load_unity3d_provider_index(conn)
@@ -2422,8 +2558,14 @@ def zipmod_unity3d_diagnostics(
                         parse_status="ok",
                         parse_error="",
                     )
+                    unreadable_status = unreadable_unity3d_dependency_status(
+                        csv_item,
+                        dependency_records,
+                    )
                     resolved_status = (
-                        Unity3dStatus(
+                        unreadable_status
+                        if unreadable_status is not None
+                        else Unity3dStatus(
                             str(item["unity3d_status"] or ""),
                             str(item["unity3d_error"] or ""),
                             str(item["unity3d_source"] or ""),
@@ -2460,7 +2602,10 @@ def zipmod_unity3d_diagnostics(
                     if resolved_status.status == "in_mod":
                         continue
                     if resolved_status.status == "error":
-                        references = main_unity3d_reference_paths(csv_item) or [item["main_ab"] or "__unity3d_error__"]
+                        references = unreadable_unity3d_dependency_references(
+                            csv_item,
+                            dependency_records,
+                        ) or main_unity3d_reference_paths(csv_item) or [item["main_ab"] or "__unity3d_error__"]
                         for reference in references:
                             issue = issues_by_path.setdefault(
                                 reference,
@@ -2488,6 +2633,7 @@ def zipmod_unity3d_diagnostics(
                                     }
                                 )
                         continue
+                    tex_reference = normalize_abdata_path("abdata", csv_item.tex_ab).casefold()
                     for reference, role in item_unity3d_reference_roles(csv_item):
                         if find_zip_unity3d_or_directory(zf, reference) is not None:
                             continue
@@ -2572,6 +2718,11 @@ def zipmod_unity3d_diagnostics(
                             )
                         elif game_resource is not None and issue["source"] != "other_zipmod":
                             issue["source"] = "game_abdata"
+                        reference_fields = issue.setdefault("reference_fields", [])
+                        if role == "main" and "MainAB" not in reference_fields:
+                            reference_fields.insert(0, "MainAB")
+                        if reference.casefold() == tex_reference and "TexAB" not in reference_fields:
+                            reference_fields.append("TexAB")
                         issue["affected_count"] += 1
                         if len(issue["affected_items"]) < 8:
                             issue["affected_items"].append(
@@ -2635,7 +2786,7 @@ def zipmod_unity3d_diagnostics(
                 issue["repair_action"] = ""
 
         manifest_issue = None
-        if not zipmod["author"]:
+        if not str(zipmod["author"] or "").strip():
             manifest_issue = {
                 "type": "manifest_author",
                 "status": "missing",
@@ -2876,7 +3027,9 @@ def cleanup_duplicate_zipmods(
                         name=str(row["file_name"] or dup_path.stem),
                         metadata={
                             "game_dir": resolve_game_dir_from_zipmod(
-                                str(dup_path), str(row["relative_path"] or "")
+                                str(dup_path), str(row["relative_path"] or ""),
+
+                                conn=conn,
                             ),
                             "relative_path": str(row["relative_path"] or ""),
                             "guid": str(zipmod["guid"] or ""),
@@ -2978,7 +3131,9 @@ def delete_primary_and_promote_duplicate(
                 name=str(zipmod["name"] or zipmod["file_name"] or primary_path.stem),
                 metadata={
                     "game_dir": resolve_game_dir_from_zipmod(
-                        str(primary_path), str(zipmod["relative_path"] or "")
+                        str(primary_path), str(zipmod["relative_path"] or ""),
+
+                        conn=conn,
                     ),
                     "relative_path": str(zipmod["relative_path"] or ""),
                     "guid": str(zipmod["guid"] or ""),
@@ -2988,7 +3143,7 @@ def delete_primary_and_promote_duplicate(
             removed_primary_file = True
 
         now = utc_now()
-        game_dir = resolve_game_dir_from_zipmod(str(promoted.path), promoted.relative_path)
+        game_dir = resolve_game_dir_from_zipmod(str(promoted.path), promoted.relative_path, conn=conn)
         prepared = None
         item_count = 0
         duplicate_items = 0
@@ -3187,7 +3342,9 @@ def merge_duplicate_zipmod(
             name=str(duplicate["file_name"] or duplicate_path.stem),
             metadata={
                 "game_dir": resolve_game_dir_from_zipmod(
-                    str(duplicate_path), str(duplicate["relative_path"] or "")
+                    str(duplicate_path), str(duplicate["relative_path"] or ""),
+
+                    conn=conn,
                 ),
                 "relative_path": str(duplicate["relative_path"] or ""),
                 "guid": guid,
@@ -3203,7 +3360,7 @@ def merge_duplicate_zipmod(
             file_size=stat.st_size,
             modified_at=timestamp_to_utc(stat.st_mtime),
         )
-        game_dir = resolve_game_dir_from_zipmod(str(primary_path), str(zipmod["relative_path"] or ""))
+        game_dir = resolve_game_dir_from_zipmod(str(primary_path), str(zipmod["relative_path"] or ""), conn=conn)
         with conn:
             _replace_mod_items(conn, game_dir, int(zipmod["id"]), candidate, thumbnail_dir, now)
             conn.execute(
@@ -3397,7 +3554,7 @@ def analyze_duplicate_zipmods(
                 file_size=stat.st_size if stat else int(raw["indexed_file_size"] or 0),
                 modified_at=timestamp_to_utc(stat.st_mtime) if stat else str(raw["indexed_modified_at"] or ""),
             )
-            game_dir = resolve_game_dir_from_zipmod(str(raw["file_path"]), str(raw["relative_path"] or ""))
+            game_dir = resolve_game_dir_from_zipmod(str(raw["file_path"]), str(raw["relative_path"] or ""), conn=conn)
             try:
                 prepared = (
                     prepare_mod_items(game_dir, candidate, thumbnail_dir, provider_index)
@@ -3645,7 +3802,9 @@ def delete_zipmod(
         if zipmod_path.is_file():
             trash_metadata = {
                 "game_dir": resolve_game_dir_from_zipmod(
-                    str(zipmod_path), str(zipmod["relative_path"] or "")
+                    str(zipmod_path), str(zipmod["relative_path"] or ""),
+
+                    conn=conn,
                 ),
                 "relative_path": str(zipmod["relative_path"] or ""),
                 "guid": str(zipmod["guid"] or ""),
@@ -3739,7 +3898,7 @@ def repair_zipmod_unity3d_from_game(
             return {"ok": False, "error": "No repairable unity3d files found"}
 
         zipmod_path = Path(zipmod["file_path"]).resolve()
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"], conn=conn)
         moved: list[str] = []
         copied: list[str] = []
         preserved_sources = {str(Path(path).resolve()).casefold() for path in (preserve_source_paths or set())}
@@ -3854,7 +4013,9 @@ def repair_zipmod_unity3d_from_game(
                     modified_at=timestamp_to_utc(provider_stat.st_mtime),
                 )
                 provider_game_dir = resolve_game_dir_from_zipmod(
-                    str(provider_path), str(provider_row["relative_path"] or "")
+                    str(provider_path), str(provider_row["relative_path"] or ""),
+
+                    conn=conn,
                 )
                 _replace_mod_items(conn, provider_game_dir, int(provider_row["id"]), provider_candidate, thumbnail_dir, now)
                 conn.execute(
@@ -3893,7 +4054,9 @@ def repair_zipmod_unity3d_from_game(
 
 
 def _compress_unity_lzma(data: bytes) -> bytes:
-    dictionary_size = 0x800000
+    # Payload streams are independent 128 KiB blocks; a larger dictionary
+    # cannot reuse history across them. Use the same tested cap for block info.
+    dictionary_size = 128 * 1024
     compressor = lzma.LZMACompressor(
         format=lzma.FORMAT_RAW,
         filters=[
@@ -3913,12 +4076,41 @@ def _compress_unity_lzma(data: bytes) -> bytes:
     return struct.pack("<BI", 0x5D, dictionary_size) + payload
 
 
-def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
-    """Rebuild a UnityFS format 6 bundle with LZMA data blocks.
+def _has_repeated_unityfs_tail(raw: bytes, declared_size: int, header_size: int) -> bool:
+    """Prove the trailer is a sequence of appended copies of preceding bytes.
 
-    The logical payload and bundle directory are preserved. Only the outer
-    block layout and compression flags are changed.
+    Explore every viable boundary, rather than greedily choosing one length.
+    Bound both trailer size and comparison work for malformed inputs.
     """
+    extra = len(raw) - declared_size
+    if not (0 < extra <= 64 * 1024 and declared_size >= header_size):
+        return False
+    pending = deque([len(raw)])
+    seen = {len(raw)}
+    comparison_budget = 16 * 1024 * 1024
+    while pending:
+        end = pending.popleft()
+        maximum = min(end - declared_size, (end - header_size) // 2)
+        for size in range(maximum, 0, -1):
+            previous_end = end - size
+            if previous_end in seen:
+                continue
+            comparison_budget -= size
+            if comparison_budget < 0:
+                return False
+            if raw[previous_end:end] != raw[previous_end - size:previous_end]:
+                continue
+            if previous_end == declared_size:
+                return True
+            seen.add(previous_end)
+            pending.append(previous_end)
+    return False
+
+
+def _read_repack_unityfs(
+    data: bytes, *, allow_duplicate_tail: bool = False,
+) -> tuple[bytes, bytes, list, bytes]:
+    """Read the payload and directory used to verify a compression-only edit."""
 
     raw = bytes(data or b"")
     cursor = 0
@@ -3945,13 +4137,20 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
         ">QIII", raw, cursor
     )
     cursor += 20
-    if declared_size > len(raw):
-        raise ValueError("UnityFS declared size exceeds file size")
+    duplicate_tail = declared_size != len(raw)
+    if duplicate_tail:
+        # Only source inputs may discard proven suffix copies. Rebuilt output
+        # stays strict; truncated files and arbitrary trailers are never repaired.
+        if not (allow_duplicate_tail and _has_repeated_unityfs_tail(raw, declared_size, cursor)):
+            raise ValueError("UnityFS declared size does not match file size")
+        raw = raw[:declared_size]
     if flags & 0x1400:
         raise ValueError("encrypted UnityFS bundles are not supported")
 
     info_pos = declared_size - compressed_info_size if flags & 0x80 else cursor
     data_pos = cursor if flags & 0x80 else cursor + compressed_info_size
+    if info_pos < cursor or info_pos + compressed_info_size > len(raw):
+        raise ValueError("Invalid UnityFS block info position")
     if flags & 0x200:
         data_pos = (data_pos + 15) & ~15
     info_compressed = raw[info_pos : info_pos + compressed_info_size]
@@ -3964,7 +4163,6 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
     info_cursor = 16
     block_count = struct.unpack_from(">I", info, info_cursor)[0]
     info_cursor += 4
-    blocks: list[tuple[int, int, bytes]] = []
     payload_parts: list[bytes] = []
     payload_cursor = data_pos
     for _ in range(block_count):
@@ -3972,6 +4170,8 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
         info_cursor += 10
         encoded = raw[payload_cursor : payload_cursor + compressed_size]
         payload_cursor += compressed_size
+        if len(encoded) != compressed_size or payload_cursor > (info_pos if flags & 0x80 else len(raw)):
+            raise ValueError("Truncated UnityFS payload block")
         mode = block_flags & 0x3F
         if mode == 0:
             decoded = encoded
@@ -3982,7 +4182,6 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
         if len(decoded) != uncompressed_size:
             raise ValueError("UnityFS data block size mismatch")
         payload_parts.append(decoded)
-        blocks.append((uncompressed_size, compressed_size, encoded))
     payload = b"".join(payload_parts)
 
     node_count = struct.unpack_from(">I", info, info_cursor)[0]
@@ -4000,18 +4199,81 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
             raise ValueError("UnityFS node exceeds decompressed payload")
         nodes.append((node_offset, node_size, node_flags, name))
 
+    if duplicate_tail and (
+        payload_cursor != (info_pos if flags & 0x80 else declared_size)
+        or info_cursor != len(info)
+    ):
+        raise ValueError("UnityFS duplicate tail requires a complete declared layout")
+
+    return raw[: cursor - 20], info[:16], nodes, payload
+
+
+def _repack_unityfs_signature(data: bytes, *, allow_duplicate_tail: bool = False) -> tuple:
+    prefix, data_hash, nodes, payload = _read_repack_unityfs(
+        data, allow_duplicate_tail=allow_duplicate_tail,
+    )
+    return prefix, data_hash, nodes, len(payload), hashlib.sha256(payload).digest()
+
+
+_UNITY_LZMA_BLOCK_BYTES = 128 * 1024
+_UNITY_LZMA_PARALLEL_MIN_BLOCKS = 8
+
+
+def _unity_lzma_worker_count() -> int:
+    # Leave CPU capacity for the renderer, verification, and other applications.
+    return min(4, max(1, (os.cpu_count() or 1) // 2))
+
+
+def _iter_unity_lzma_blocks(payload: bytes):
+    """Yield independent streams in source order with a bounded work queue."""
+    block_count = max(1, (len(payload) + _UNITY_LZMA_BLOCK_BYTES - 1) // _UNITY_LZMA_BLOCK_BYTES)
+    workers = _unity_lzma_worker_count()
+    if workers <= 1 or block_count < _UNITY_LZMA_PARALLEL_MIN_BLOCKS:
+        for start in range(0, max(1, len(payload)), _UNITY_LZMA_BLOCK_BYTES):
+            chunk = payload[start:start + _UNITY_LZMA_BLOCK_BYTES]
+            yield len(chunk), _compress_unity_lzma(chunk)
+        return
+
+    pending = deque()
+    starts = iter(range(0, len(payload), _UNITY_LZMA_BLOCK_BYTES))
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="unity-lzma")
+
+    def submit_next():
+        start = next(starts, None)
+        if start is None:
+            return False
+        chunk = payload[start:start + _UNITY_LZMA_BLOCK_BYTES]
+        pending.append((len(chunk), executor.submit(_compress_unity_lzma, chunk)))
+        return True
+
+    try:
+        # At most 2 * workers blocks (1 MiB at four workers), never a whole
+        # bundle's worth of futures or copied uncompressed input chunks.
+        for _ in range(workers * 2):
+            if not submit_next():
+                break
+        while pending:
+            size, future = pending.popleft()
+            yield size, future.result()
+            submit_next()
+    finally:
+        # An encoding error or a closed iterator must not leave background work
+        # running when the caller continues with the next archive member.
+        for _, future in pending:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
+    """Rebuild a UnityFS format 6 bundle, preserving its logical contents."""
+    prefix, data_hash, nodes, payload = _read_repack_unityfs(data, allow_duplicate_tail=True)
     compressed_payload = bytearray()
     new_blocks: list[tuple[int, int, int]] = []
-    for start in range(0, len(payload), 128 * 1024):
-        chunk = payload[start : start + 128 * 1024]
-        encoded = _compress_unity_lzma(chunk)
+    for size, encoded in _iter_unity_lzma_blocks(payload):
         compressed_payload.extend(encoded)
-        new_blocks.append((len(chunk), len(encoded), 1))
-    if not payload:
-        new_blocks.append((0, len(_compress_unity_lzma(b"")), 1))
-        compressed_payload.extend(_compress_unity_lzma(b""))
+        new_blocks.append((size, len(encoded), 1))
 
-    info_writer = bytearray(info[:16])
+    info_writer = bytearray(data_hash)
     info_writer += struct.pack(">I", len(new_blocks))
     for uncompressed_size, compressed_size, block_flags in new_blocks:
         info_writer += struct.pack(">IIH", uncompressed_size, compressed_size, block_flags)
@@ -4022,7 +4284,6 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
     info_raw = bytes(info_writer)
     info_lzma = _compress_unity_lzma(info_raw)
 
-    prefix = raw[: cursor - 20]
     result_size = len(prefix) + 20 + len(compressed_payload) + len(info_lzma)
     output = prefix + struct.pack(">QIII", result_size, len(info_lzma), len(info_raw), 0xC1)
     output += compressed_payload + info_lzma
@@ -4031,23 +4292,113 @@ def repack_unity3d_lzma_bytes(data: bytes) -> bytes:
     return output
 
 
+_UNITY3D_REPACK_LOCK = threading.Lock()
+_UNITY3D_REPACK_ERRORS = ZIPMOD_MEMBER_READ_ERRORS + (
+    sqlite3.Error, ValueError, struct.error, lzma.LZMAError,
+)
+
+
+def _repack_file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _refresh_repacked_zipmod(conn, zipmod, zipmod_path, thumbnail_dir):
+    now = utc_now()
+    stat = zipmod_path.stat()
+    candidate = ZipmodCandidate(
+        manifest=read_manifest(zipmod_path),
+        path=zipmod_path,
+        relative_path=zipmod["relative_path"],
+        file_size=stat.st_size,
+        modified_at=timestamp_to_utc(stat.st_mtime),
+    )
+    if candidate.manifest.scan_status != "ok":
+        raise ValueError(candidate.manifest.scan_error or "Invalid repacked manifest")
+    game_dir = resolve_game_dir_from_zipmod(str(zipmod_path), zipmod["relative_path"], conn=conn)
+    with conn:
+        _replace_mod_items(conn, game_dir, int(zipmod["id"]), candidate, thumbnail_dir, now)
+        scanned = conn.execute(
+            "SELECT scan_status, item_count, unity3d_uncompressed_count FROM zipmods WHERE id = ?", (zipmod["id"],)
+        ).fetchone()
+        if scanned["scan_status"] not in {"", "ok"} or int(scanned["item_count"]) != int(zipmod["item_count"]):
+            raise ValueError("Repacked index scan failed or item count changed")
+        conn.execute(
+            "UPDATE zipmods SET file_size = ?, modified_at = ?, updated_at = ? WHERE id = ?",
+            (candidate.file_size, candidate.modified_at, now, int(zipmod["id"])),
+        )
+        # Remove the durable intent in the SAME transaction as the index.
+        conn.execute("DELETE FROM unity3d_repack_recovery WHERE zipmod_id = ?", (zipmod["id"],))
+    return int(scanned["unity3d_uncompressed_count"] or 0)
+
+
 def repair_zipmod_unity3d_lzma(
     zipmod_id: int,
     db_path: Path = DEFAULT_DB_PATH,
     thumbnail_dir: Path = DEFAULT_THUMBNAIL_DIR,
 ) -> dict:
-    """Recompress uncompressed referenced Unity3D members and refresh the index."""
+    """Serialize archive commits/recovery across direct and bulk requests."""
+    with _UNITY3D_REPACK_LOCK:
+        return _repair_zipmod_unity3d_lzma(zipmod_id, db_path, thumbnail_dir)
 
-    resolved = db_path.resolve()
-    if not resolved.exists() or not resolved.is_file():
-        return {"ok": False, "error": "Database not found"}
-    conn = sqlite3.connect(resolved)
-    conn.row_factory = sqlite3.Row
+
+def _repair_zipmod_unity3d_lzma(zipmod_id, db_path, thumbnail_dir) -> dict:
+    """Keep a durable intent before file replacement; retry recovers only the index."""
+    state = {
+        "id": int(zipmod_id), "file_path": "", "stage": "preflight",
+        "file_replaced": False, "index_updated": False, "recovery_pending": False,
+        "repacked": [], "member_skipped": [], "unresolved_count": 0,
+    }
+    conn = None
+
+    def finish(status, error=""):
+        result = {**state, "ok": status in {"success", "partial", "recovered"},
+                  "status": status, "skipped": list(state["member_skipped"])}
+        if error:
+            result["error"] = error
+        if "size_before" in state and "size_after" in state:
+            result["size_delta"] = state["size_after"] - state["size_before"]
+            result["size_saved"] = -result["size_delta"]
+            result["size_change_percent"] = result["size_delta"] / state["size_before"] * 100 if state["size_before"] else 0
+        result["message"] = error or (
+            f"Recompressed {len(state['repacked'])} Unity3D file(s); "
+            f"unresolved {state['unresolved_count']}; status {status}"
+        )
+        return result
+
     try:
+        resolved = db_path.resolve()
+        if not resolved.is_file():
+            return finish("failed", "Database not found")
+        conn = sqlite3.connect(resolved)
+        conn.row_factory = sqlite3.Row
         init_db(conn)
         zipmod = conn.execute("SELECT * FROM zipmods WHERE id = ?", (int(zipmod_id),)).fetchone()
         if zipmod is None:
-            return {"ok": False, "error": f"Zipmod not found: {zipmod_id}"}
+            return finish("failed", f"Zipmod not found: {zipmod_id}")
+        zipmod_path = Path(zipmod["file_path"]).resolve()
+        state["file_path"] = str(zipmod_path)
+        pending = conn.execute("SELECT * FROM unity3d_repack_recovery WHERE zipmod_id = ?", (zipmod_id,)).fetchone()
+        if pending is not None:
+            state["stage"] = "recovery"
+            state["recovery_pending"] = True
+            if str(zipmod_path) != pending["file_path"]:
+                return finish("failed", "Recovery path changed; inspect the archive before retrying")
+            current_hash = _repack_file_digest(zipmod_path)
+            if current_hash == pending["output_sha256"]:
+                details = json.loads(pending["details_json"])
+                state.update(details)
+                state.update(file_replaced=False, recovery_pending=True, recovered=True, stage="index")
+                state["unresolved_count"] = _refresh_repacked_zipmod(conn, zipmod, zipmod_path, thumbnail_dir)
+                state.update(index_updated=True, recovery_pending=False, stage="completed")
+                state["recovered"] = True
+                return finish("partial" if state["member_skipped"] or state["unresolved_count"] else "recovered")
+            if current_hash != pending["source_sha256"]:
+                return finish("failed", "Recovery fingerprint mismatch; archive was changed externally")
+            # The process stopped before the replacement. It is safe to retry.
+            with conn:
+                conn.execute("DELETE FROM unity3d_repack_recovery WHERE zipmod_id = ?", (zipmod_id,))
+            state.update(recovery_pending=False, stage="preflight")
         item_count = int(zipmod["item_count"] or 0)
         file_size = int(zipmod["file_size"] or 0)
         if (
@@ -4055,14 +4406,18 @@ def repair_zipmod_unity3d_lzma(
             or item_count <= 0
             or file_size / item_count <= UNCOMPRESSED_UNITY3D_AVERAGE_SIZE_BYTES
         ):
-            return {"ok": False, "error": "This zipmod does not meet the uncompressed Unity3D warning threshold"}
+            return finish("skipped", "This zipmod does not meet the uncompressed Unity3D warning threshold")
 
-        zipmod_path = Path(zipmod["file_path"]).resolve()
         size_before = zipmod_path.stat().st_size
+        state["size_before"] = size_before
+        source_hash = _repack_file_digest(zipmod_path)
         replacements: dict[str, bytes] = {}
-        skipped: list[dict[str, str]] = []
+        signatures = {}
+        skipped = state["member_skipped"]
+        state["stage"] = "compress"
         with zipfile.ZipFile(zipmod_path, "r") as zf:
             index = ZipMemberIndex(zf)
+            original_names = sorted(zf.namelist())
             dependency_rows = conn.execute(
                 """
                 SELECT resource_path
@@ -4072,59 +4427,89 @@ def repair_zipmod_unity3d_lzma(
                 """,
                 (int(zipmod_id),),
             ).fetchall()
+            seen_members = set()
             for row in dependency_rows:
                 resource_path = normalize_zip_path(str(row["resource_path"] or ""))
                 member = index.find_member(resource_path)
                 if not resource_path or member is None:
                     skipped.append({"path": resource_path, "error": "Unity3D member not found in zipmod"})
                     continue
+                if member in seen_members:
+                    continue
+                seen_members.add(member)
                 try:
-                    replacements[member] = repack_unity3d_lzma_bytes(zf.read(member))
-                except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:
+                    # A previous index failure may have left old compression metadata.
+                    compression = inspect_unity3d_member_compression(zf, member)
+                    if compression == UNITY3D_COMPRESSION_UNKNOWN:
+                        raise ValueError("Unity3D compression is unreadable")
+                    if compression != UNITY3D_COMPRESSION_NONE:
+                        continue
+                    data = zf.read(member)
+                    signature = _repack_unityfs_signature(data, allow_duplicate_tail=True)
+                    encoded = repack_unity3d_lzma_bytes(data)
+                    if _repack_unityfs_signature(encoded) != signature:
+                        raise ValueError("Repacked UnityFS payload or directory differs from source")
+                    signatures[member] = signature
+                    replacements[member] = encoded
+                except _UNITY3D_REPACK_ERRORS as exc:
                     skipped.append({"path": resource_path, "error": str(exc)})
         if not replacements:
-            return {"ok": False, "error": "No readable uncompressed Unity3D members could be repacked", "skipped": skipped}
-        rewrite_zip_members(zipmod_path, replacements)
+            state["stage"] = "index"
+            state["unresolved_count"] = _refresh_repacked_zipmod(conn, zipmod, zipmod_path, thumbnail_dir)
+            state.update(index_updated=True, size_after=zipmod_path.stat().st_size)
+            if skipped or state["unresolved_count"]:
+                return finish("failed", "No readable uncompressed Unity3D members could be repacked")
+            state.update(recovered=True, stage="completed")
+            return finish("recovered")
 
-        now = utc_now()
-        stat = zipmod_path.stat()
-        size_after = stat.st_size
-        candidate = ZipmodCandidate(
-            manifest=read_manifest(zipmod_path),
-            path=zipmod_path,
-            relative_path=zipmod["relative_path"],
-            file_size=stat.st_size,
-            modified_at=timestamp_to_utc(stat.st_mtime),
+        state["stage"] = "validate"
+        def validate_and_record(temp_path):
+            with zipfile.ZipFile(temp_path) as archive:
+                if sorted(archive.namelist()) != original_names:
+                    raise ValueError("Repacked archive member list differs from source")
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    raise zipfile.BadZipFile(f"CRC check failed: {bad_member}")
+                for member, signature in signatures.items():
+                    if _repack_unityfs_signature(archive.read(member)) != signature:
+                        raise ValueError(f"Repacked UnityFS verification failed: {member}")
+            if _repack_file_digest(zipmod_path) != source_hash:
+                raise ValueError("Source archive changed while recompressing; no replacement performed")
+            output_size = temp_path.stat().st_size
+            details = {"repacked": sorted(normalize_zip_path(path) for path in replacements),
+                       "member_skipped": skipped, "size_before": size_before,
+                       "size_after": output_size}
+            with conn:
+                conn.execute(
+                    "INSERT INTO unity3d_repack_recovery VALUES (?, ?, ?, ?, ?, ?)",
+                    (zipmod_id, str(zipmod_path), source_hash, _repack_file_digest(temp_path),
+                     json.dumps(details, ensure_ascii=False), utc_now()),
+                )
+            state.update(recovery_pending=True, stage="replace")
+
+        rewrite_zip_members(
+            zipmod_path,
+            replacements,
+            validate_callback=validate_and_record,
+            store_all_members=True,
         )
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
-        with conn:
-            _replace_mod_items(conn, game_dir, int(zipmod_id), candidate, thumbnail_dir, now)
-            conn.execute(
-                "UPDATE zipmods SET file_size = ?, modified_at = ?, updated_at = ? WHERE id = ?",
-                (candidate.file_size, candidate.modified_at, now, int(zipmod_id)),
-            )
-        return {
-            "ok": True,
-            "repacked": sorted(normalize_zip_path(path) for path in replacements),
-            "skipped": skipped,
-            "size_before": size_before,
-            "size_after": size_after,
-            "size_delta": size_after - size_before,
-            "size_saved": size_before - size_after,
-            "size_change_percent": ((size_after - size_before) / size_before * 100) if size_before else 0,
-            "message": f"Recompressed {len(replacements)} Unity3D file(s) with LZMA and rebuilt the zipmod",
-        }
-    except (OSError, zipfile.BadZipFile, ValueError, struct.error, lzma.LZMAError) as exc:
-        return {"ok": False, "error": str(exc)}
+        state.update(file_replaced=True, repacked=sorted(normalize_zip_path(path) for path in replacements), stage="index")
+        state["size_after"] = zipmod_path.stat().st_size
+        state["unresolved_count"] = _refresh_repacked_zipmod(conn, zipmod, zipmod_path, thumbnail_dir)
+        state.update(index_updated=True, recovery_pending=False, stage="completed")
+        return finish("partial" if skipped or state["unresolved_count"] else "success")
+    except _UNITY3D_REPACK_ERRORS as exc:
+        return finish("failed", str(exc))
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def bulk_repack_zipmods_unity3d_lzma(
     zipmod_ids: Iterable[int],
     db_path: Path = DEFAULT_DB_PATH,
     thumbnail_dir: Path = DEFAULT_THUMBNAIL_DIR,
-    progress_callback: Callable[[int, int, int], None] | None = None,
+    progress_callback: Callable[[int, int, int, dict], None] | None = None,
 ) -> dict:
     """Recompress eligible Unity3D members in each selected zipmod."""
 
@@ -4141,52 +4526,85 @@ def bulk_repack_zipmods_unity3d_lzma(
         return {"ok": False, "error": "No zipmods selected"}
 
     repaired: list[dict] = []
+    partial: list[dict] = []
     skipped: list[dict] = []
     failures: list[dict] = []
-    skip_errors = {
-        "This zipmod does not meet the uncompressed Unity3D warning threshold",
-        "No readable uncompressed Unity3D members could be repacked",
-    }
 
     for index, zipmod_id in enumerate(ids, start=1):
-        result = repair_zipmod_unity3d_lzma(
-            zipmod_id,
-            db_path=db_path,
-            thumbnail_dir=thumbnail_dir,
-        )
-        if result.get("ok"):
-            repaired.append({
-                "id": zipmod_id,
-                "repacked": result.get("repacked") or [],
-                "repacked_count": len(result.get("repacked") or []),
-                "size_before": result.get("size_before"),
-                "size_after": result.get("size_after"),
-                "size_delta": result.get("size_delta"),
-            })
+        try:
+            result = repair_zipmod_unity3d_lzma(
+                zipmod_id, db_path=db_path, thumbnail_dir=thumbnail_dir,
+            )
+        except _UNITY3D_REPACK_ERRORS as exc:
+            # A failed archive must not prevent later selections from running.
+            result = {"ok": False, "status": "failed", "stage": "preflight", "error": str(exc)}
+        entry = {**result, "id": zipmod_id,
+                 "repacked_count": len(result.get("repacked") or [])}
+        if result.get("status") == "skipped":
+            entry["reason"] = result.get("error") or result.get("message")
+            skipped.append(entry)
+        elif result.get("status") == "partial":
+            partial.append(entry)
+        elif result.get("ok"):
+            repaired.append(entry)
         else:
-            error = str(result.get("error") or "Recompression failed")
-            entry = {"id": zipmod_id, "reason": error}
-            if error in skip_errors:
-                skipped.append(entry)
-            else:
-                failures.append({"id": zipmod_id, "error": error})
+            entry["error"] = str(result.get("error") or "Recompression failed")
+            failures.append(entry)
         if progress_callback:
-            progress_callback(index, len(ids), zipmod_id)
+            completed = repaired + partial
+            committed = [item for item in completed + failures if item.get("file_replaced")]
+            progress_callback(
+                index,
+                len(ids),
+                zipmod_id,
+                {
+                    "status": "running",
+                    "selected_count": len(ids),
+                    "processed_count": index,
+                    "current_zipmod_id": zipmod_id,
+                    "repaired_count": len(repaired),
+                    "partial_count": len(partial),
+                    "recovered_count": sum(bool(item.get("recovered")) for item in completed),
+                    "repacked_file_count": sum(
+                        item["repacked_count"] for item in completed if not item.get("recovered")
+                    ),
+                    "file_replaced_count": len(committed),
+                    "recovery_pending_count": sum(
+                        bool(item.get("recovery_pending")) for item in completed + failures
+                    ),
+                    "member_skipped_count": sum(
+                        len(item.get("member_skipped") or []) for item in completed + failures
+                    ),
+                    "skipped_count": len(skipped),
+                    "failure_count": len(failures),
+                },
+            )
 
+    completed = repaired + partial
+    committed = [entry for entry in completed + failures if entry.get("file_replaced")]
+    status = ("partial" if completed else "failed") if failures or partial else "success"
     return {
-        "ok": len(failures) == 0 or len(repaired) > 0 or len(skipped) > 0,
+        "ok": status != "failed",
+        "status": status,
         "selected_count": len(ids),
+        "processed_count": len(ids),
         "repaired_count": len(repaired),
-        "repacked_file_count": sum(item["repacked_count"] for item in repaired),
-        "total_size_before": sum(int(item["size_before"] or 0) for item in repaired),
-        "total_size_after": sum(int(item["size_after"] or 0) for item in repaired),
-        "total_size_delta": sum(int(item["size_delta"] or 0) for item in repaired),
+        "partial_count": len(partial),
+        "recovered_count": sum(bool(entry.get("recovered")) for entry in completed),
+        "repacked_file_count": sum(item["repacked_count"] for item in completed if not item.get("recovered")),
+        "file_replaced_count": len(committed),
+        "recovery_pending_count": sum(bool(entry.get("recovery_pending")) for entry in completed + failures),
+        "member_skipped_count": sum(len(entry.get("member_skipped") or []) for entry in completed + failures),
+        "total_size_before": sum(int(item.get("size_before") or 0) for item in committed),
+        "total_size_after": sum(int(item.get("size_after") or 0) for item in committed),
+        "total_size_delta": sum(int(item.get("size_delta") or 0) for item in committed),
         "skipped_count": len(skipped),
         "failure_count": len(failures),
         "repaired": repaired,
+        "partial": partial,
         "skipped": skipped,
         "failures": failures,
-        "message": f"Recompressed {len(repaired)} zipmod(s), skipped {len(skipped)}, failed {len(failures)}",
+        "message": f"重压缩完成 {len(repaired)} 个，部分完成 {len(partial)} 个，跳过 {len(skipped)} 个，失败 {len(failures)} 个",
     }
 
 
@@ -4223,6 +4641,7 @@ def bulk_repair_zipmods_unity3d_from_game(
     conn.row_factory = sqlite3.Row
     try:
         init_db(conn)
+        indexed_game_dir = get_database_metadata(conn, MOD_INDEX_GAME_DIR)
         zipmod_rows = {
             int(row["id"]): row
             for row in conn.execute(
@@ -4246,7 +4665,7 @@ def bulk_repair_zipmods_unity3d_from_game(
             if progress_callback:
                 progress_callback("analyze", index, len(ids), zipmod_id)
             continue
-        game_dir = resolve_game_dir_from_zipmod(row["file_path"], row["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(row["file_path"], row["relative_path"], indexed_game_dir)
         for issue in diagnostics.get("issues") or []:
             if issue.get("status") != "not_in_mod":
                 continue
@@ -4319,15 +4738,6 @@ def bulk_repair_zipmods_unity3d_from_game(
     }
 
 
-def safe_thumbnail_file_name(item_id: str, image_path: Path) -> str:
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", image_path.stem).strip("._-") or "thumbnail"
-    item = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item_id)).strip("._-") or "item"
-    suffix = image_path.suffix.lower()
-    if suffix not in {".png", ".jpg", ".jpeg", ".tga"}:
-        suffix = ".png"
-    return f"{item}_{stem}{suffix}"
-
-
 def thumbnail_csv_reference_for_arcname(image_arcname: str) -> tuple[str, str]:
     relative_image_path = normalize_zip_path(image_arcname).removeprefix("abdata/")
     relative_path = Path(relative_image_path)
@@ -4361,8 +4771,6 @@ def export_zipmod_item_thumbnail(
         item = conn.execute("SELECT * FROM mod_items WHERE id = ?", (int(mod_item_id),)).fetchone()
         if item is None:
             return {"ok": False, "error": f"Item not found: {mod_item_id}"}
-        if str(item["item_domain"] or "") == "studio":
-            return {"ok": False, "error": "Studio items do not use thumbnails"}
         if item["thumbnail_status"] not in {"ready", "ok"}:
             return {"ok": False, "error": "Current item thumbnail is not ready"}
 
@@ -4501,6 +4909,9 @@ def rewrite_zip_members(
     zipmod_path: Path,
     replacements: dict[str, bytes],
     removals: Iterable[str] | None = None,
+    *,
+    validate_callback: Callable[[Path], None] | None = None,
+    store_all_members: bool = False,
 ) -> None:
     normalized_replacements = {
         normalize_zip_path(path).lower(): (normalize_zip_path(path), data)
@@ -4512,8 +4923,9 @@ def rewrite_zip_members(
 
     try:
         written: set[str] = set()
+        target_compression = zipfile.ZIP_STORED if store_all_members else zipfile.ZIP_DEFLATED
         with zipfile.ZipFile(zipmod_path, "r") as source, zipfile.ZipFile(
-            temp_path, "w", compression=zipfile.ZIP_DEFLATED
+            temp_path, "w", compression=target_compression
         ) as target:
             target.comment = source.comment
             for info in source.infolist():
@@ -4525,16 +4937,153 @@ def rewrite_zip_members(
                     target.writestr(arcname, data)
                     written.add(key)
                     continue
-                _copy_zip_member_compressed(source, target, info)
+                if store_all_members:
+                    _copy_zip_member_stored(source, target, info)
+                else:
+                    _copy_zip_member_compressed(source, target, info)
 
             for key, (arcname, data) in normalized_replacements.items():
                 if key not in written:
                     target.writestr(arcname, data)
 
+        if validate_callback is not None:
+            validate_callback(temp_path)
         temp_path.replace(zipmod_path)
     except Exception:
         temp_path.unlink(missing_ok=True)
         raise
+
+
+def repack_zipmods_to_store(
+    source_dir: Path | str,
+    progress_callback: Callable[[int, int, dict], None] | None = None,
+) -> dict:
+    """Recursively rewrite compressed zipmods so every member uses ZIP_STORED.
+
+    The archive is replaced only after the temporary output passes a full CRC
+    check and every member reports ZIP_STORED. Invalid archives are isolated to
+    the result list so a later zipmod can still be processed.
+    """
+    root = Path(source_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("请选择有效的模组目录。")
+
+    paths = []
+    for candidate in root.rglob("*"):
+        if not candidate.is_file() or candidate.suffix.lower() != ".zipmod":
+            continue
+        resolved = candidate.resolve()
+        if resolved == root or root not in resolved.parents:
+            continue
+        paths.append(resolved)
+    paths.sort(key=lambda path: str(path).casefold())
+    converted: list[dict] = []
+    unchanged: list[dict] = []
+    failures: list[dict] = []
+    total_before = 0
+    total_after = 0
+    total = len(paths)
+    plans: dict[Path, tuple[list[zipfile.ZipInfo], list[zipfile.ZipInfo]]] = {}
+    preflight_failures: dict[Path, dict] = {}
+
+    def relative_name(path: Path) -> str:
+        try:
+            return str(path.relative_to(root))
+        except ValueError:
+            return str(path)
+
+    def validate_stored_archive(candidate: Path) -> None:
+        with zipfile.ZipFile(candidate, "r") as archive:
+            bad_member = archive.testzip()
+            if bad_member:
+                raise zipfile.BadZipFile(f"CRC 校验失败: {bad_member}")
+            if any(info.compress_type != zipfile.ZIP_STORED for info in archive.infolist()):
+                raise zipfile.BadZipFile("归档仍包含压缩成员")
+
+    for path in paths:
+        entry = {"path": relative_name(path), "absolute_path": str(path)}
+        try:
+            with zipfile.ZipFile(path, "r") as archive:
+                infos = archive.infolist()
+            compressed_members = [
+                info for info in infos
+                if not info.is_dir() and info.compress_type != zipfile.ZIP_STORED
+            ]
+            plans[path] = (infos, compressed_members)
+        except Exception as exc:
+            preflight_failures[path] = {**entry, "error": str(exc)}
+
+    convertible_count = sum(len(compressed_members) > 0 for _, compressed_members in plans.values())
+    if progress_callback is not None:
+        progress_callback(0, total, {
+            "scanned_count": total,
+            "convertible_count": convertible_count,
+            "processed_count": 0,
+            "converted_count": 0,
+            "unchanged_count": 0,
+            "failure_count": len(preflight_failures),
+            "current_path": "",
+        })
+
+    for index, path in enumerate(paths, start=1):
+        entry = {"path": relative_name(path), "absolute_path": str(path)}
+        try:
+            if path in preflight_failures:
+                failures.append(preflight_failures[path])
+                continue
+            infos, compressed_members = plans[path]
+            if not compressed_members:
+                unchanged.append({**entry, "member_count": len(infos)})
+            else:
+                before = path.stat().st_size
+                rewrite_zip_members(path, {}, validate_callback=validate_stored_archive, store_all_members=True)
+                after = path.stat().st_size
+                total_before += before
+                total_after += after
+                converted.append({
+                    **entry,
+                    "member_count": len(infos),
+                    "converted_member_count": len(compressed_members),
+                    "size_before": before,
+                    "size_after": after,
+                    "size_delta": after - before,
+                })
+        except Exception as exc:
+            failures.append({**entry, "error": str(exc)})
+        finally:
+            if progress_callback is not None:
+                progress_callback(index, total, {
+                    "scanned_count": total,
+                    "convertible_count": convertible_count,
+                    "processed_count": index,
+                    "converted_count": len(converted),
+                    "unchanged_count": len(unchanged),
+                    "failure_count": len(failures),
+                    "current_path": entry["path"],
+                })
+
+    status = "partial" if failures and converted else ("failed" if failures else "success")
+    return {
+        "ok": not failures or bool(converted),
+        "status": status,
+        "source_dir": str(root),
+        "scanned_count": total,
+        "convertible_count": convertible_count,
+        "processed_count": total,
+        "converted_count": len(converted),
+        "unchanged_count": len(unchanged),
+        "failure_count": len(failures),
+        "total_size_before": total_before,
+        "total_size_after": total_after,
+        "total_size_delta": total_after - total_before,
+        "converted": converted,
+        "unchanged": unchanged,
+        "failures": failures,
+        "message": (
+            f"已扫描 {total} 个 zipmod，转换 {len(converted)} 个，"
+            f"已是仅储存 {len(unchanged)} 个，失败 {len(failures)} 个"
+        ),
+    }
 
 
 def _strip_zip64_extra_field(extra: bytes) -> bytes:
@@ -4604,6 +5153,21 @@ def _copy_zip_member_compressed(
     target._didModify = True
 
 
+def _copy_zip_member_stored(
+    source: zipfile.ZipFile,
+    target: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+) -> None:
+    """Copy an unchanged member while forcing the outer ZIP entry to Store."""
+    if info.flag_bits & 0x0001:
+        raise NotImplementedError("Cannot preserve encrypted ZIP members")
+    copied_info = copy.copy(info)
+    copied_info.compress_type = zipfile.ZIP_STORED
+    copied_info.flag_bits &= ~0x0008
+    copied_info.extra = _strip_zip64_extra_field(copied_info.extra)
+    target.writestr(copied_info, source.read(info))
+
+
 def delete_mod_item(
     mod_item_id: int,
     db_path: Path = DEFAULT_DB_PATH,
@@ -4637,7 +5201,9 @@ def delete_mod_item(
         if item_count <= 1:
             trash_metadata = {
                 "game_dir": resolve_game_dir_from_zipmod(
-                    str(zipmod_path), str(zipmod["relative_path"] or "")
+                    str(zipmod_path), str(zipmod["relative_path"] or ""),
+
+                    conn=conn,
                 ),
                 "relative_path": str(zipmod["relative_path"] or ""),
                 "guid": str(zipmod["guid"] or ""),
@@ -4762,7 +5328,7 @@ def delete_mod_item(
             file_size=stat.st_size,
             modified_at=timestamp_to_utc(stat.st_mtime),
         )
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"], conn=conn)
         with conn:
             _replace_mod_items(conn, game_dir, int(zipmod["id"]), candidate, thumbnail_dir, now)
             conn.execute(
@@ -4835,9 +5401,10 @@ def get_zipmod_manifest(
         return {
             "ok": True,
             "fields": _manifest_fields_from_root(root),
+            "uncensor_entries": uncensor_entries_from_manifest(root),
             "zipmod": _zipmod_row_payload(conn, int(zipmod["id"])),
         }
-    except (OSError, ET.ParseError, zipfile.BadZipFile, ValueError) as exc:
+    except (*ZIPMOD_MEMBER_READ_ERRORS, ET.ParseError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         conn.close()
@@ -5048,7 +5615,7 @@ def update_zipmod_manifest(
             file_size=stat.st_size,
             modified_at=timestamp_to_utc(stat.st_mtime),
         )
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"], conn=conn)
         with conn:
             _replace_mod_items(conn, game_dir, int(zipmod["id"]), candidate, thumbnail_dir, now)
             conn.execute(
@@ -5084,6 +5651,68 @@ def update_zipmod_manifest(
         conn.close()
 
 
+def remove_replaced_thumbnail_caches(conn, thumbnail_dir: Path, old_paths: Iterable[str], current_path: str) -> None:
+    root = thumbnail_dir.resolve()
+    current = Path(current_path).resolve()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for value in set(filter(None, old_paths)):
+            path = Path(value).resolve()
+            if path == current or root not in path.parents or path.suffix.lower() != ".png":
+                continue
+            in_use = conn.execute(
+                "SELECT 1 FROM mod_items WHERE thumbnail_cache_path COLLATE NOCASE IN (?, ?) "
+                "UNION ALL SELECT 1 FROM builtin_items WHERE thumbnail_cache_path COLLATE NOCASE IN (?, ?) LIMIT 1",
+                (value, str(path), value, str(path)),
+            ).fetchone()
+            if not in_use:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"[Thumbnails] Could not remove old cache {path}: {exc}", file=sys.stderr)
+
+
+def superseded_item_thumbnail_members(zf: zipfile.ZipFile, csv_path: str, item_key: str) -> set[str]:
+    items = list(iter_open_zip_csv_items(zf))
+    matching = [item for item in items if item.csv_path.lower() == csv_path.lower() and item.item_id == item_key]
+    if len(matching) != 1 or any(item.parse_status != "ok" for item in items):
+        return set()
+
+    target = matching[0]
+    index = ZipMemberIndex(zf)
+    old_member = next((member for path in possible_direct_image_paths(target.thumb_ab, target.thumb_tex)
+                       if (member := find_zip_member(zf, path, index)) and is_image_path(member)), None)
+    candidates = {old_member} if old_member else set()
+    siblings = [item for item in items if item is not target]
+    if item_key.isascii() and item_key.isdecimal():
+        # Legacy uploads used the item ID and a random name. Other categories can reuse the ID.
+        legacy_name = re.compile(rf"abdata/thumbnail/star_manager/{item_key}_preview-[0-9a-f]{{32}}\.png", re.I)
+        candidates.update(name for name in zf.namelist() if legacy_name.fullmatch(normalize_zip_path(name)))
+
+    referenced = set()
+    fallback_names = set()
+    for item in siblings:
+        paths = possible_direct_image_paths(item.thumb_ab, item.thumb_tex) + resource_image_candidates(item)
+        paths.append(normalize_abdata_path(item.main_manifest, item.main_ab))
+        referenced.update(key for path in paths for key in zip_path_match_keys(path))
+        fallback_names.update(name.lower() for name in thumbnail_image_file_names(item.thumb_tex))
+    return {name for name in candidates if not zip_path_match_keys(name) & referenced
+            and Path(normalize_zip_path(name)).name.lower() not in fallback_names}
+
+
+def write_thumbnail_png(output: Path, data: bytes) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+        temporary.replace(output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def import_zipmod_item_thumbnail(
     mod_item_id: int,
     image_path: str,
@@ -5105,41 +5734,56 @@ def import_zipmod_item_thumbnail(
         item = conn.execute("SELECT * FROM mod_items WHERE id = ?", (int(mod_item_id),)).fetchone()
         if item is None:
             return {"ok": False, "error": f"Item not found: {mod_item_id}"}
-        if str(item["item_domain"] or "") == "studio":
-            return {"ok": False, "error": "Studio items do not use thumbnails"}
         zipmod = conn.execute("SELECT * FROM zipmods WHERE id = ?", (item["zipmod_id"],)).fetchone()
         if zipmod is None:
             return {"ok": False, "error": f"Zipmod not found: {item['zipmod_id']}"}
+        if str(item["item_domain"] or "") == "studio":
+            from star_manager.services.studio_thumbnails import import_studio_screenshot
+            return import_studio_screenshot(conn, item, zipmod, source_image, thumbnail_dir)
 
         zipmod_path = Path(zipmod["file_path"]).resolve()
         if not zipmod_path.is_file():
             return {"ok": False, "error": "Zipmod file not found"}
 
+        from star_manager.services.studio_thumbnails import read_thumbnail_png
+
+        data = read_thumbnail_png(source_image)
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM mod_items WHERE id = ?", (int(mod_item_id),)).fetchone()
+        if current is None or dict(current) != dict(item):
+            raise ValueError("物品索引已变化，请重新选择物品")
+        original_stat = zipmod_path.stat()
         csv_path = normalize_zip_path(item["csv_path"])
         item_key = str(item["item_id"] or "")
-        image_arcname = normalize_zip_path(
-            f"abdata/thumbnail/star_manager/{safe_thumbnail_file_name(item['item_id'], source_image)}"
-        )
+        digest = hashlib.sha256(f"{csv_path}|{item_key}|".encode() + data).hexdigest()
+        image_arcname = f"abdata/thumbnail/star_manager/{digest}.png"
         csv_thumb_ab, csv_thumb_tex = thumbnail_csv_reference_for_arcname(image_arcname)
+        new_cache = thumbnail_cache_path(thumbnail_dir, zipmod["guid"], item_key, csv_thumb_ab, csv_thumb_tex)
 
         with zipfile.ZipFile(zipmod_path, "r") as zf:
             csv_member = find_zip_member(zf, csv_path)
             if csv_member is None:
                 return {"ok": False, "error": f"CSV not found in zipmod: {csv_path}"}
-            new_csv = rewrite_csv_thumbnail_reference(
-                zf.read(csv_member),
-                str(item["item_id"]),
-                csv_thumb_ab,
-                csv_thumb_tex,
-            )
+            new_csv = rewrite_csv_thumbnail_reference(zf.read(csv_member), item_key, csv_thumb_ab, csv_thumb_tex)
+            old_members = superseded_item_thumbnail_members(zf, csv_path, item_key)
 
-        rewrite_zip_members(
-            zipmod_path,
-            {
-                csv_path: new_csv,
-                image_arcname: source_image.read_bytes(),
-            },
-        )
+        def validate(candidate: Path) -> None:
+            stat = zipmod_path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != (original_stat.st_size, original_stat.st_mtime_ns):
+                raise ValueError("模组文件已变化，请重试")
+            with zipfile.ZipFile(candidate) as archive:
+                if archive.read(image_arcname) != data or archive.read(csv_path) != new_csv:
+                    raise ValueError("缩略图写入验证失败")
+            write_thumbnail_png(new_cache, data)
+
+        had_cache = new_cache.is_file()
+        try:
+            rewrite_zip_members(zipmod_path, {csv_path: new_csv, image_arcname: data}, old_members | {image_arcname},
+                                validate_callback=validate)
+        except Exception:
+            if not had_cache:
+                new_cache.unlink(missing_ok=True)
+            raise
 
         now = utc_now()
         stat = zipmod_path.stat()
@@ -5150,7 +5794,7 @@ def import_zipmod_item_thumbnail(
             file_size=stat.st_size,
             modified_at=timestamp_to_utc(stat.st_mtime),
         )
-        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"])
+        game_dir = resolve_game_dir_from_zipmod(zipmod["file_path"], zipmod["relative_path"], conn=conn)
         with conn:
             _replace_mod_items(conn, game_dir, int(zipmod["id"]), candidate, thumbnail_dir, now)
             conn.execute(
@@ -5187,6 +5831,12 @@ def import_zipmod_item_thumbnail(
         updated_item = None
         if updated is not None:
             cache_path = str(updated["thumbnail_cache_path"] or "")
+            if updated["thumbnail_status"] == "ready" and cache_path:
+                old_caches = [str(item["thumbnail_cache_path"] or "")]
+                for name in old_members:
+                    old_ab, old_tex = thumbnail_csv_reference_for_arcname(name)
+                    old_caches.append(str(thumbnail_cache_path(thumbnail_dir, zipmod["guid"], item_key, old_ab, old_tex)))
+                remove_replaced_thumbnail_caches(conn, thumbnail_dir, old_caches, cache_path)
             updated_item = {
                 "id": updated["id"],
                 "zipmod_id": updated["zipmod_id"],
@@ -5217,7 +5867,7 @@ def import_zipmod_item_thumbnail(
         if updated_item is not None:
             response["item"] = updated_item
         return response
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         conn.close()
@@ -5885,7 +6535,8 @@ def ensure_mod_item_thumbnail(
         if item is None:
             return {"ok": False, "error": f"Item not found: {mod_item_id}"}
         if str(item["item_domain"] or "") == "studio":
-            return {"ok": False, "error": "Studio items do not use thumbnails"}
+            from star_manager.services.studio_thumbnails import recover_studio_thumbnail
+            return recover_studio_thumbnail(conn, item, thumbnail_dir)
         if str(item["parse_status"] or "") != "ok":
             return {"ok": False, "error": "Item parsing is not ready"}
         if not str(item["thumb_tex"] or "").strip():
@@ -5935,6 +6586,7 @@ def ensure_mod_item_thumbnail(
                 str(zipmod["author"] or ""),
                 str(zipmod["scan_status"] or "ok"),
                 str(zipmod["scan_error"] or ""),
+                parse_mod_types(zipmod["mod_types_json"]),
             ),
             path=zipmod_path,
             relative_path=str(zipmod["relative_path"] or ""),
@@ -5958,6 +6610,7 @@ def ensure_mod_item_thumbnail(
         game_dir = resolve_game_dir_from_zipmod(
             str(zipmod["file_path"] or ""),
             str(zipmod["relative_path"] or ""),
+            conn=conn,
         )
         provider_index = load_unity3d_provider_index(conn)
 

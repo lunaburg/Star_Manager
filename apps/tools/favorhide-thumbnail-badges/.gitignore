@@ -1,0 +1,6 @@
+bin/
+obj/
+inspection/bin/
+inspection/obj/
+validation/bin/
+validation/obj/

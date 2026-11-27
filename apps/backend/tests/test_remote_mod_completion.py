@@ -300,6 +300,8 @@ class RemoteModCompletionTests(unittest.TestCase):
             def fake_download(candidate, game_root, progress_callback=None, control_callback=None, target_lock=None):
                 thread_ids.add(threading.get_ident())
                 barrier.wait(timeout=5)
+                progress_callback(int(candidate["remote_id"]), 10)
+                barrier.wait(timeout=5)
                 target = Path(game_root) / "mods" / "Remote" / candidate["file_name"]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(b"zipmod")
@@ -310,10 +312,14 @@ class RemoteModCompletionTests(unittest.TestCase):
                     "downloaded_size": 6,
                 }
 
+            def fake_index(game_root, db_path, thumbnail_dir, target, callback):
+                callback(30, "indexing")
+                return {"guid": "indexed"}
+
             with (
                 patch.object(completion, "DEFAULT_REMOTE_INDEX_PATH", remote_db),
                 patch.object(completion, "_download_candidate", side_effect=fake_download),
-                patch.object(completion, "index_single_zipmod", return_value={"guid": "indexed"}) as index,
+                patch.object(completion, "index_single_zipmod", side_effect=fake_index) as index,
             ):
                 result = completion.download_card_missing_mods(
                     str(game_dir), [1, 2, 3],
@@ -330,6 +336,18 @@ class RemoteModCompletionTests(unittest.TestCase):
             self.assertIn("install", phases)
             self.assertLess(max(i for i, phase in enumerate(phases) if phase == "download"), min(i for i, phase in enumerate(phases) if phase == "install"))
             self.assertTrue(all("download_speed_bps" in event for event in progress_events))
+            # At the barrier all three transfers have different byte counts.
+            mixed = next(event["file_progress"] for event in progress_events
+                         if [event["file_progress"][f"sample.guid.{i}"]["downloaded_bytes"] for i in range(1, 4)] == [1, 2, 3])
+            self.assertEqual([mixed[f"sample.guid.{i}"]["download_progress"] for i in range(1, 4)], [10, 20, 30])
+            # Previous events are immutable snapshots, not references to live state.
+            self.assertEqual(mixed["sample.guid.1"]["phase"], "download")
+            indexing = next(event["file_progress"] for event in progress_events
+                            if event["file_progress"]["sample.guid.1"]["install_progress"] == 30)
+            self.assertEqual(indexing["sample.guid.1"]["phase"], "install")
+            self.assertEqual(indexing["sample.guid.2"]["phase"], "downloaded")
+            self.assertEqual(indexing["sample.guid.2"]["install_progress"], 0)
+            self.assertTrue(all(item["phase"] == "completed" for item in progress_events[-1]["file_progress"].values()))
 
     def test_safe_relative_path_discards_traversal_and_invalid_windows_names(self):
         path = completion._safe_relative_path(
@@ -339,6 +357,51 @@ class RemoteModCompletionTests(unittest.TestCase):
 
         self.assertEqual(path.parts, ("Author", "CON_bad", "mod_.zipmod"))
         self.assertNotIn("..", path.parts)
+
+    def test_failed_files_keep_their_actual_progress_without_completing_other_rows(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            game_dir = root / "HS2"
+            (game_dir / "mods").mkdir(parents=True)
+            (game_dir / "HoneySelect2.exe").write_bytes(b"")
+            remote_db = root / "remote.sqlite"
+            source = "https://sideload.betterrepack.com/download/AISHS2/"
+            _remote_db(remote_db, [
+                (i, source, f"{source}{i}.zipmod", f"{i}.zipmod", f"{i}.zipmod",
+                 f"sample.{i}", f"sample.{i}", f"Sample {i}", "1", "Author", 10, "ok", 1)
+                for i in range(1, 4)
+            ])
+            events = []
+
+            def fake_download(candidate, game_root, progress_callback, *args):
+                progress_callback(2, 10)
+                if candidate["remote_id"] == 2:
+                    raise OSError("download failed")
+                return {**candidate, "target_path": str(root / candidate["file_name"]), "downloaded_size": 10}
+
+            def fake_index(game_root, db_path, thumbnail_dir, target, callback):
+                callback(30, "indexing")
+                if target.name == "3.zipmod":
+                    raise OSError("index failed")
+                return {"guid": "sample.1"}
+
+            with (
+                patch.object(completion, "DEFAULT_REMOTE_INDEX_PATH", remote_db),
+                patch.object(completion, "_download_candidate", side_effect=fake_download),
+                patch.object(completion, "index_single_zipmod", side_effect=fake_index),
+            ):
+                result = completion.download_card_missing_mods(
+                    str(game_dir), [1, 2, 3],
+                    progress_callback=lambda value, message, details: events.append(details),
+                    db_path=root / "local.sqlite", thumbnail_dir=root / "thumbnails",
+                )
+            self.assertEqual(result["failure_count"], 2)
+            files = events[-1]["file_progress"]
+            self.assertEqual(files["sample.1"]["phase"], "completed")
+            self.assertEqual(files["sample.2"]["phase"], "failed")
+            self.assertEqual(files["sample.2"]["download_progress"], 20)
+            self.assertEqual(files["sample.3"]["phase"], "failed")
+            self.assertEqual(files["sample.3"]["install_progress"], 30)
 
     def test_resolve_candidates_rejects_two_versions_of_same_guid(self):
         with TemporaryDirectory() as temp_dir:

@@ -128,7 +128,7 @@
 | `MainData` 读取 | 已接入 | 后端只读解析返回候选 GameObject，优先保留源物品的 `MainData` |
 | Unity3D 对象复制与重命名 | 已接入 | 模板和工程内已有资源均可复制所选对象并按输入名称重命名；工程内已有资源会在临时副本验证后原子回写 |
 | 工程内 Unity3D 资源选择 | 已接入 | `MainAB` 行会列出当前工程 `abdata/` 下已有的 Unity3D，资源编辑区直接确认文件和 `MainData` |
-| Sims 4 Package → FBX | 已接入 | 位于模组工程区域的“Package → FBX”工具按钮，以弹窗选择源 `.package`、输出目录并查看导出结果；配置 Blender 时会自动检测并安全清理完全重合、方向相反的重复三角面 |
+| Sims 4 Package → FBX | 已接入 | 位于模组工程区域的“Package → FBX”工具按钮，以弹窗选择源 `.package`、输出目录并查看导出结果；配置 Blender 时自动清理可安全判定的反向重合面，并为每套 UV 重建、验证切线及副切线 |
 | FBX 应用旋转与缩放 | 已接入 | 位于工作台顶部的当前物品工具栏；按 Blender 默认方式导入当前项目内的 `.fbx`，只应用 Mesh 自带的旋转与缩放并保留 Armature 的坐标系/单位变换，不提供额外角度或倍率输入 |
 | FBX 纯网格 | 已接入 | 位于工作台顶部的当前物品工具栏；选择当前项目目录内的 `.fbx`，删除骨骼、蒙皮 Modifier 与顶点组并在原目录生成新的静态 FBX |
 | 绑定 HS2 骨架 | 已接入 | 位于工作台顶部的当前物品工具栏；选择 Mesh FBX 和外部 `body.fbx`，加入 HS2 骨架但不添加蒙皮 |
@@ -515,10 +515,20 @@ Package → FBX 导出结果卡片的垃圾桶按钮会直接调用 `deleteSims4
 - 按透明度覆盖清理完全没有可见像素的三角面；
 - 配置 Blender 时，使用内置 TS4 参考骨架和 GEOM 原始权重临时固化为 HS2 对齐 T-Pose；双臂保持水平和方向不变，左右整条手臂骨骼链分别向躯干水平平移上臂长度的 6%，减轻肩部外撑；
 - T-Pose 固化后自动检测位置完全重合、几何法向相反的重复三角面；只自动删除材质一致且能由分角法向或网格中心方向安全判定的反向副本，歧义组和同位置超过两个面的组保持不变；
+- 配置 Blender 时，在姿势与几何处理完成后为每套 UV 重建 MikkTSpace tangent/binormal；保留 UV 坐标及可用的源法线，仅在自定义法线导致无效切线时重建法线后重试。无蒙皮数据的模型同样执行切线处理；
 - 导出阶段移除 Armature、骨骼、顶点组和蒙皮，最终 FBX 是静态纯网格；
 - Blender 未配置时仍可导出未固化姿势的静态 FBX。
 
 导出结果总览显示反向重合面的检测与处理结果；单个 FBX 文件行只保留文件名和打开/定位操作。后端响应和 `extraction_manifest.json` 使用 `reverse_duplicate_groups_detected`、`reverse_duplicate_faces_removed`、`reverse_duplicate_ambiguous_groups` 字段记录数量；处理后的 `vertices` 和 `triangles` 仍是最终导出网格的实际数量。
+
+### Package 导出自动重建切线空间（2026-10-31）
+
+- **问题背景**：Package 导出的 FBX 需要手工重建 UV 切线与副切线，部分带退化 UV 的模型在游戏中出现黑三角。
+- **根因**：`resources/sims4/attach_ts4_skin_blender.py` 的最终 FBX 导出未启用 `use_tspace`；无蒙皮的模型还会绕过 Blender 后处理。
+- **解决方案**：在 T-Pose 固化、移除蒙皮和反向面清理完成后逐 UV 计算 MikkTSpace，以 `use_tspace=True` 输出。逐层校验实际二进制 FBX 的 tangent/binormal 名称、面角数量、映射、有限性和非零长度，通过后才原子替换中间 FBX；失败返回错误并保留原中间文件。默认保留自定义法线，只有其导致无效切线时清除并重试；不翻面、不重建 UV。无蒙皮导出也进入该阶段。
+- **结果记录**：响应和 manifest 新增 `tangent_space_model_count`；弹窗结果摘要显示切线空间处理模型数；各模型包含 `tangent_space_rebuilt`、`tangent_space_verified`、`tangent_space_normals_rebuilt` 和 `tangent_uv_layers`（UV 名、退化面数、向量数、无效向量数）。成功提示显示已处理模型数。未配置 Blender 时保持静态导出，并明确提示未重建切线空间、记录 false / 0。
+- **验证结果**：Blender 5.2 实际验证双 UV、镜像 UV、完全退化 UV、自定义法线失败回退、无蒙皮模型、带源权重的完整 T-Pose 流程、缺失二进制切线层拒绝与校验失败不替换原文件；导出后重新导入确认拓扑及 UV 一致。Python 相关测试中 10 项通过，2 项既有 GEOM 解析测试因缺少 `extracted/panda_dress/raw_resources/panda_lod0_D9DAE30E1866ABF6.geom` 无法执行；前端生产构建通过。
+- **适用边界**：依赖设置中的 Blender；直接运行纯 Python 提取器或不配置 Blender 不执行 MikkTSpace。游戏/SB3Utility 仍须使用 FBX 自带 Normals/Tangents，几何穿插、贴图及 shader 双面问题不由切线重建保证解决；未完成实机游戏验证。已运行的后端需重启，发布版需重新打包后生效。
 
 相关入口和配置包括 `selectPackageFile`、`openFbxInBlender`、设置页的 Blender 路径，以及 `apps/build-resources/workbench-templates/` 中的打包资源。该工具的详细输入输出约束应继续与 `backend-interface.md` 和打包文档保持一致。
 

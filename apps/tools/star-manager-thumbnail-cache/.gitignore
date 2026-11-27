@@ -1,0 +1,6 @@
+bin/
+obj/
+validation/bin/
+validation/obj/
+validation/mono-smoke/bin/
+validation/mono-smoke/obj/

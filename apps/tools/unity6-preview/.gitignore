@@ -1,0 +1,11 @@
+/Library/
+/Temp/
+/Obj/
+/Logs/
+/UserSettings/
+/Assets/Generated/
+/Assets/Resources/
+*.csproj
+*.sln
+*.slnx
+*.meta

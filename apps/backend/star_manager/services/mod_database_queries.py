@@ -5,15 +5,18 @@ import shutil
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
 from star_manager.services.mod_database_core import (
     DEFAULT_DB_PATH,
     DEFAULT_THUMBNAIL_DIR,
     UNKNOWN_AUTHOR,
+    database_version_status,
+    parse_mod_types,
     get_database_metadata,
     init_db,
+    resolve_game_dir_from_zipmod,
     utc_now,
 )
 
@@ -82,16 +85,6 @@ def normalize_abdata_path(root: str, path: str) -> str:
 
 def is_unity3d_path(path: str) -> bool:
     return Path(str(path or "").lower()).suffix == ".unity3d"
-
-
-def resolve_game_dir_from_zipmod(file_path: str, relative_path: str) -> Path:
-    zipmod_path = Path(file_path).resolve()
-    relative_parent = Path(str(relative_path or "")).parent
-    mods_dir = zipmod_path.parent
-    if str(relative_parent) not in {"", "."}:
-        for _part in relative_parent.parts:
-            mods_dir = mods_dir.parent
-    return mods_dir.parent
 
 
 def resolve_game_abdata_path(game_dir: Path, abdata_path: str) -> Path:
@@ -169,6 +162,8 @@ def thumbnail_recovery_url_for_item(
         return ""
     if str(thumbnail_status or "") not in {"ready", "ok"}:
         return ""
+    if str(kind or "").strip() == "__studio_item__":
+        return f"/mods/items/{int(item_id)}/thumbnail"
     if str(kind or "").strip() in MAP_SCENE_KINDS or not str(thumb_tex or "").strip():
         return ""
     return f"/mods/items/{int(item_id)}/thumbnail"
@@ -475,6 +470,7 @@ def database_status(
         "card_missing_dependency_count": 0,
         "last_card_built_at": "",
         "last_built_at": "",
+        **database_version_status(),
     }
     if not exists:
         return result
@@ -482,6 +478,7 @@ def database_status(
     conn = sqlite3.connect(resolved)
     conn.row_factory = sqlite3.Row
     try:
+        result.update(database_version_status(conn))
         result["zipmod_count"] = int(
             conn.execute("SELECT COUNT(*) FROM zipmods WHERE scan_status != 'stale'").fetchone()[0]
         )
@@ -542,7 +539,7 @@ def database_status(
                       OR COALESCE(unity3d_missing_count, 0) > 0
                   )
                   AND (
-                      TRIM(COALESCE(author, '')) = ''
+                      TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''
                       OR COALESCE(unity3d_status, '') IN ('in_game', 'not_in_mod')
                       OR COALESCE(unity3d_not_in_mod_count, 0) > 0
                       OR COALESCE(unity3d_in_game_count, 0) > 0
@@ -625,6 +622,8 @@ def find_zipmod_paths_by_guid(
     required_guids: Iterable[str],
     mods_dir: Path | str | None = None,
     db_path: Path = DEFAULT_DB_PATH,
+    *,
+    auxiliary_mod_dirs: Sequence[Path | str] = (),
 ) -> tuple[set[str], set[str]]:
     guids = {str(guid) for guid in required_guids if str(guid)}
     if not guids:
@@ -634,7 +633,7 @@ def find_zipmod_paths_by_guid(
     if not resolved.exists() or not resolved.is_file():
         return set(), guids
 
-    resolved_mods_dir = Path(mods_dir).resolve() if mods_dir else None
+    roots = tuple(Path(root).resolve() for root in (mods_dir, *auxiliary_mod_dirs) if root)
     conn = sqlite3.connect(resolved)
     conn.row_factory = sqlite3.Row
     try:
@@ -660,7 +659,7 @@ def find_zipmod_paths_by_guid(
                 zipmod_path = Path(str(row["file_path"])).resolve()
                 if not zipmod_path.is_file():
                     continue
-                if resolved_mods_dir and resolved_mods_dir not in zipmod_path.parents:
+                if roots and not any(root in zipmod_path.parents for root in roots):
                     continue
                 matched_paths.add(str(zipmod_path))
                 matched_guids.add(str(row["guid"]))
@@ -823,6 +822,10 @@ def list_zipmods(
     usage: str = "",
     guid: str = "",
     zipmod_id: int = 0,
+    author_missing: bool = False,
+    sort_by: str = "guid",
+    sort_order: str = "asc",
+    mod_type: str = "",
 ) -> dict:
     resolved = db_path.resolve()
     offset = max(0, int(offset))
@@ -830,8 +833,25 @@ def list_zipmods(
     author = str(author or "").strip()
     status = str(status or "").strip()
     usage = str(usage or "").strip()
+    mod_type = str(mod_type or "").strip().casefold()
+    if mod_type not in {"normal", "uncensor", "shader", "studio"}:
+        mod_type = ""
     guid = str(guid or "").strip()
     zipmod_id = max(0, int(zipmod_id or 0))
+    sort_by = str(sort_by or "guid").strip().casefold()
+    order_by = {
+        "guid": "guid",
+        "name": "name",
+        "author": "author",
+        "version": "version",
+        "created_at": "created_at",
+        "item_count": "item_count",
+        "file_size": "file_size",
+        "scanned": "last_scanned_at",
+    }
+    if sort_by not in order_by:
+        sort_by = "guid"
+    sort_order = "desc" if str(sort_order or "asc").strip().casefold() == "desc" else "asc"
     if not resolved.exists() or not resolved.is_file():
         return {
             "exists": False,
@@ -841,7 +861,7 @@ def list_zipmods(
             "limit": limit,
             "total": 0,
             "has_more": False,
-            "filters": {"author": author, "status": status, "usage": usage, "guid": guid, "zipmod_id": zipmod_id},
+            "filters": {"author": author, "author_missing": author_missing, "status": status, "usage": usage, "guid": guid, "zipmod_id": zipmod_id, "mod_type": mod_type},
         }
 
     conn = sqlite3.connect(resolved)
@@ -851,23 +871,35 @@ def list_zipmods(
         where_sql = ""
         params: list[object] = []
         where_clauses: list[str] = ["scan_status != 'stale'"]
+        if mod_type:
+            where_clauses.append(
+                """
+                EXISTS (
+                    SELECT 1 FROM json_each(
+                        CASE WHEN json_valid(zipmods.mod_types_json)
+                             THEN zipmods.mod_types_json ELSE '[]' END
+                    ) AS mod_type_entry
+                    WHERE mod_type_entry.type = 'text' AND mod_type_entry.value = ?
+                )
+                """
+            )
+            params.append(mod_type)
         if zipmod_id:
             where_clauses.append("id = ?")
             params.append(zipmod_id)
         if guid:
             where_clauses.append("guid COLLATE NOCASE = ?")
             params.append(guid)
-        if author:
-            if author == UNKNOWN_AUTHOR:
-                where_clauses.append("TRIM(COALESCE(author, '')) = ''")
-            else:
-                where_clauses.append("TRIM(author) LIKE ? ESCAPE '\\' COLLATE NOCASE")
-                params.append(f"%{escape_like(author)}%")
+        if author_missing:
+            where_clauses.append("TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''")
+        elif author:
+            where_clauses.append("TRIM(author) LIKE ? ESCAPE '\\' COLLATE NOCASE")
+            params.append(f"%{escape_like(author)}%")
         if status == "normal":
             where_clauses.append(
                 """
                 scan_status = 'ok'
-                AND TRIM(COALESCE(author, '')) != ''
+                AND TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) != ''
                 AND COALESCE(unity3d_status, '') NOT IN ('missing', 'error')
                 AND COALESCE(unity3d_status, '') NOT IN ('in_game', 'not_in_mod')
                 AND COALESCE(unity3d_not_in_mod_count, 0) = 0
@@ -899,7 +931,7 @@ def list_zipmods(
                 """
                 (
                     scan_status != 'ok'
-                    OR TRIM(COALESCE(author, '')) = ''
+                    OR TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''
                     OR COALESCE(unity3d_status, '') IN ('missing', 'error')
                     OR COALESCE(unity3d_status, '') IN ('in_game', 'not_in_mod')
                     OR COALESCE(unity3d_not_in_mod_count, 0) > 0
@@ -931,7 +963,7 @@ def list_zipmods(
             where_clauses.append(
                 """
                 (
-                    TRIM(COALESCE(author, '')) = ''
+                    TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''
                     OR COALESCE(unity3d_status, '') IN ('in_game', 'not_in_mod')
                     OR COALESCE(unity3d_not_in_mod_count, 0) > 0
                     OR COALESCE(unity3d_in_game_count, 0) > 0
@@ -970,7 +1002,7 @@ def list_zipmods(
                 """
             )
         elif status == "manifest_author":
-            where_clauses.append("TRIM(COALESCE(author, '')) = ''")
+            where_clauses.append("TRIM(COALESCE(author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''")
         elif status == "missing_manifest":
             where_clauses.append("scan_status IN ('missing_manifest', 'invalid_manifest', 'read_error')")
         elif status == "read_error":
@@ -1060,6 +1092,9 @@ def list_zipmods(
                 "status": row["scan_status"],
                 "name": row["name"] or row["file_name"],
                 "author": row["author"] or UNKNOWN_AUTHOR,
+                "author_missing": not str(row["author"] or "").strip(),
+                "visibility": row["visibility"],
+                "mod_types": list(parse_mod_types(row["mod_types_json"])),
                 "version": row["version"],
                 "item_count": row["item_count"],
                 "duplicate_zipmod_count": row["duplicate_zipmod_count"],
@@ -1087,7 +1122,7 @@ def list_zipmods(
             }
             for row in conn.execute(
                 f"""
-                SELECT id, scan_status, name, author, version, item_count,
+                SELECT id, scan_status, name, author, visibility, version, item_count, mod_types_json,
                        unity3d_status, unity3d_not_in_mod_count, unity3d_in_mod_count,
                        unity3d_in_game_count, unity3d_other_mod_count,
                        unity3d_missing_count, unity3d_error, unity3d_compression,
@@ -1110,7 +1145,7 @@ def list_zipmods(
                        ) AS thumbnail_issue_count
                 FROM zipmods
                 {where_sql}
-                ORDER BY guid COLLATE NOCASE
+                ORDER BY {order_by[sort_by]} COLLATE NOCASE {sort_order.upper()}, id {sort_order.upper()}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, limit, offset],
@@ -1124,7 +1159,7 @@ def list_zipmods(
             "limit": limit,
             "total": total,
             "has_more": offset + len(rows) < total,
-            "filters": {"author": author, "status": status, "usage": usage, "zipmod_id": zipmod_id},
+            "filters": {"author": author, "author_missing": author_missing, "status": status, "usage": usage, "zipmod_id": zipmod_id, "sort_by": sort_by, "sort_order": sort_order, "mod_type": mod_type},
         }
     finally:
         conn.close()
@@ -1259,6 +1294,7 @@ def export_zipmods(
                 game_dir = resolve_game_dir_from_zipmod(
                     str(unity_row["file_path"] or ""),
                     str(unity_row["relative_path"] or ""),
+                    conn=conn,
                 )
                 for reference in zipmod_unity3d_reference_paths(unity_row):
                     key = normalize_zip_path(reference).lower()
@@ -1413,6 +1449,10 @@ def _orphaned_usage_item_ids(conn: sqlite3.Connection) -> set[int]:
     return fallback_ids
 
 
+class ItemQueryCancelled(RuntimeError):
+    """The client left this read-only item-list request before it completed."""
+
+
 def list_mod_items(
     db_path: Path = DEFAULT_DB_PATH,
     offset: int = 0,
@@ -1430,7 +1470,11 @@ def list_mod_items(
     locate_guid: str = "",
     locate_slot: str = "",
     locate_local_slot: str = "",
+    author_missing: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict:
+    if cancel_check and cancel_check():
+        raise ItemQueryCancelled()
     resolved = db_path.resolve()
     offset = max(0, int(offset))
     limit = min(1000, max(1, int(limit)))
@@ -1465,6 +1509,7 @@ def list_mod_items(
                 "search": search,
                 "kind": kind,
                 "author": author,
+                "author_missing": author_missing,
                 "status": status,
                 "usage": usage,
                 "source": source,
@@ -1475,6 +1520,8 @@ def list_mod_items(
     conn.row_factory = sqlite3.Row
     try:
         init_db(conn)
+        if cancel_check:
+            conn.set_progress_handler(lambda: int(cancel_check()), 5000)
         if usage in {"used", "unused"}:
             conn.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS star_manager_usage_fallback (id INTEGER PRIMARY KEY)"
@@ -1513,10 +1560,10 @@ def list_mod_items(
                 else:
                     clauses.append("TRIM(mod_items.kind) = ?")
                     query_params.append(kind)
-            if author:
-                if author == UNKNOWN_AUTHOR:
-                    clauses.append("TRIM(COALESCE(mod_items.zipmod_author, '')) = ''")
-                elif author == BUILTIN_SOURCE_LABEL:
+            if author_missing:
+                clauses.append("TRIM(COALESCE(mod_items.zipmod_author, ''), CHAR(9, 10, 11, 12, 13, 32)) = ''")
+            elif author:
+                if author == BUILTIN_SOURCE_LABEL:
                     clauses.append("1 = 0")
                 else:
                     clauses.append("TRIM(mod_items.zipmod_author) = ?")
@@ -1633,7 +1680,7 @@ def list_mod_items(
                 else:
                     clauses.append("TRIM(builtin_items.category_no) = ?")
                     query_params.append(kind)
-            if author and author != BUILTIN_SOURCE_LABEL:
+            if author_missing or (author and author != BUILTIN_SOURCE_LABEL):
                 clauses.append("1 = 0")
             if status == "ready":
                 clauses.append(
@@ -1784,6 +1831,8 @@ def list_mod_items(
             raw_rows = raw_rows[:limit]
         rows = []
         for row in raw_rows:
+            if cancel_check and cancel_check():
+                raise ItemQueryCancelled()
             if row["source_type"] == "builtin":
                 rows.append(
                     {
@@ -1839,7 +1888,7 @@ def list_mod_items(
                     "status": row["status"],
                     "thumbnail_status": row["thumbnail_status"],
                     "thumbnail_cache_path": row["thumbnail_cache_path"],
-                    "thumbnail_url": "" if row["item_domain"] == "studio" else (
+                    "thumbnail_url": (
                         thumbnail_url_for_cache_path(row["thumbnail_cache_path"])
                         or thumbnail_recovery_url_for_item(
                             row["id"],
@@ -1884,11 +1933,16 @@ def list_mod_items(
                 "search": search,
                 "kind": kind,
                 "author": author,
+                "author_missing": author_missing,
                 "status": status,
                 "usage": usage,
                 "source": source,
             },
         }
+    except sqlite3.OperationalError as error:
+        if cancel_check and cancel_check():
+            raise ItemQueryCancelled() from error
+        raise
     finally:
         conn.close()
 

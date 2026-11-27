@@ -12,6 +12,7 @@ import traceback
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from io_scene_fbx import parse_fbx
 
 
 # Move each complete arm chain toward the torso by a small amount while
@@ -21,6 +22,8 @@ ARM_INWARD_OFFSET_RATIO = 0.06
 REVERSE_FACE_POSITION_TOLERANCE = 1.0e-6
 REVERSE_FACE_NORMAL_DOT = -0.999
 REVERSE_FACE_SCORE_EPSILON = 1.0e-6
+TANGENT_EPSILON = 1.0e-6
+UV_AREA_EPSILON = 1.0e-12
 
 
 def fnv32_lower(value: str) -> int:
@@ -61,7 +64,7 @@ def load_template(template_path: Path) -> bpy.types.Object:
     return armatures[0]
 
 
-def load_mesh(fbx_path: Path, armature: bpy.types.Object) -> bpy.types.Object:
+def load_mesh(fbx_path: Path, armature: bpy.types.Object | None) -> bpy.types.Object:
     existing = set(bpy.context.scene.objects)
     bpy.ops.import_scene.fbx(filepath=str(fbx_path), use_anim=False)
     meshes = [
@@ -417,39 +420,157 @@ def cleanup_reverse_duplicate_triangles(mesh_object: bpy.types.Object) -> dict:
         bm.free()
 
 
-def export_static_fbx(output_path: Path) -> None:
+def _valid_direction(value) -> bool:
+    return all(math.isfinite(c) for c in value) and value.length > TANGENT_EPSILON
+
+
+def rebuild_tangent_space(mesh_object: bpy.types.Object) -> dict:
+    """Calculate MikkTSpace after posing/cleanup, retaining all UV coordinates."""
+    mesh = mesh_object.data
+    if not mesh.uv_layers or not mesh.polygons:
+        raise RuntimeError("网格缺少 UV 或三角面，无法重建切线空间")
+    if any(len(p.vertices) != 3 for p in mesh.polygons):
+        raise RuntimeError("切线空间重建要求三角网格，已停止导出以保留拓扑")
+
+    def calculate() -> list[dict]:
+        layers = []
+        for uv in mesh.uv_layers:
+            degenerate = 0
+            for polygon in mesh.polygons:
+                a, b, c = [uv.data[i].uv for i in polygon.loop_indices]
+                area = ((b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x)) * 0.5
+                degenerate += abs(area) <= UV_AREA_EPSILON
+            mesh.calc_tangents(uvmap=uv.name)
+            try:
+                invalid = sum(
+                    not _valid_direction(loop.tangent)
+                    or not _valid_direction(loop.bitangent)
+                    or not math.isfinite(loop.bitangent_sign)
+                    for loop in mesh.loops
+                )
+            finally:
+                mesh.free_tangents()
+            layers.append({
+                "name": uv.name,
+                "degenerate_uv_faces": degenerate,
+                "vector_count": len(mesh.loops),
+                "invalid_count": invalid,
+            })
+        return layers
+
+    layers = calculate()
+    normals_rebuilt = False
+    if any(layer["invalid_count"] for layer in layers) and mesh.has_custom_normals:
+        # Some imported split normals make MikkTSpace produce zero vectors.
+        # Retry with Blender normals only when the original normals fail.
+        bpy.ops.object.select_all(action="DESELECT")
+        mesh_object.select_set(True)
+        bpy.context.view_layer.objects.active = mesh_object
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        normals_rebuilt = True
+        layers = calculate()
+    invalid = sum(layer["invalid_count"] for layer in layers)
+    if invalid:
+        raise RuntimeError(f"切线空间重建后仍有 {invalid} 个无效面角，已停止导出")
+    return {
+        "tangent_space_rebuilt": True,
+        "tangent_space_normals_rebuilt": normals_rebuilt,
+        "tangent_uv_layers": layers,
+    }
+
+
+def verify_exported_tangent_space(path: Path, expected_layers: list[dict]) -> None:
+    """Verify the actual FBX arrays before replacing the extracted source."""
+    root, _version = parse_fbx.parse(str(path))
+
+    def walk(element):
+        yield element
+        for child in element.elems:
+            yield from walk(child)
+
+    def child(element, name):
+        return next((value for value in element.elems if value.id == name), None)
+
+    expected = {layer["name"]: layer["vector_count"] for layer in expected_layers}
+    for kind, array_name in ((b"LayerElementTangent", b"Tangents"),
+                             (b"LayerElementBinormal", b"Binormals")):
+        found = {}
+        for element in walk(root):
+            if element.id != kind:
+                continue
+            name_node = child(element, b"Name")
+            name = name_node.props[0].decode("utf-8") if name_node and name_node.props else ""
+            values_node = child(element, array_name)
+            values = values_node.props[0] if values_node and values_node.props else []
+            if name in found or name not in expected or len(values) != expected[name] * 3:
+                raise RuntimeError("FBX 切线空间层名称或向量数量验证失败")
+            mapping = child(element, b"MappingInformationType")
+            reference = child(element, b"ReferenceInformationType")
+            if (not mapping or mapping.props != [b"ByPolygonVertex"]
+                    or not reference or reference.props != [b"Direct"]):
+                raise RuntimeError("FBX 切线空间映射方式验证失败")
+            for offset in range(0, len(values), 3):
+                if not _valid_direction(Vector(values[offset:offset+3])):
+                    raise RuntimeError("FBX 仍包含无效切线或副切线，已停止导出")
+            found[name] = len(values) // 3
+        if found != expected:
+            raise RuntimeError("FBX 未包含每套 UV 对应的切线和副切线")
+
+
+def export_static_fbx(output_path: Path) -> dict:
+    meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
+    if len(meshes) != 1:
+        raise RuntimeError("Package FBX 导出要求场景中只有一个网格")
+    statistics = rebuild_tangent_space(meshes[0])
     temporary_path = output_path.with_name(f"{output_path.stem}.tpose.tmp.fbx")
-    bpy.ops.export_scene.fbx(
-        filepath=str(temporary_path),
-        use_selection=False,
-        object_types={"MESH"},
-        global_scale=1.0,
-        apply_unit_scale=True,
-        apply_scale_options="FBX_SCALE_NONE",
-        axis_forward="Z",
-        axis_up="Y",
-        use_space_transform=True,
-        bake_space_transform=False,
-        use_mesh_modifiers=False,
-        bake_anim=False,
-        path_mode="RELATIVE",
-        embed_textures=False,
-    )
-    os.replace(temporary_path, output_path)
+    try:
+        result = bpy.ops.export_scene.fbx(
+            filepath=str(temporary_path),
+            use_selection=False,
+            object_types={"MESH"},
+            global_scale=1.0,
+            apply_unit_scale=True,
+            apply_scale_options="FBX_SCALE_NONE",
+            axis_forward="Z",
+            axis_up="Y",
+            use_space_transform=True,
+            bake_space_transform=False,
+            use_mesh_modifiers=False,
+            use_tspace=True,
+            bake_anim=False,
+            path_mode="RELATIVE",
+            embed_textures=False,
+        )
+        if "FINISHED" not in result:
+            raise RuntimeError("Blender FBX 导出未完成")
+        verify_exported_tangent_space(temporary_path, statistics["tangent_uv_layers"])
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    statistics["tangent_space_verified"] = True
+    return statistics
 
 
 def process_job(ts4_template_path: Path, job: dict) -> dict:
     fbx_path = Path(job["fbx_path"]).resolve()
-    skin_path = Path(job["skin_path"]).resolve()
     clear_scene()
-    ts4_armature = load_template(ts4_template_path)
-    mesh = load_mesh(fbx_path, ts4_armature)
-    skin_data = json.loads(skin_path.read_text(encoding="utf-8"))
-    statistics = apply_skin(mesh, ts4_armature, skin_data)
-    statistics.update(convert_to_t_pose(mesh, ts4_armature))
-    statistics.update(remove_rigging_data(mesh, ts4_armature))
+    if job.get("skin_path"):
+        ts4_armature = load_template(ts4_template_path)
+        mesh = load_mesh(fbx_path, ts4_armature)
+        skin_data = json.loads(Path(job["skin_path"]).read_text(encoding="utf-8"))
+        statistics = apply_skin(mesh, ts4_armature, skin_data)
+        statistics.update(convert_to_t_pose(mesh, ts4_armature))
+        statistics.update(remove_rigging_data(mesh, ts4_armature))
+    else:
+        mesh = load_mesh(fbx_path, None)
+        statistics = {"rigged": False, "t_pose_baked": False, "skin_data_removed": True}
     statistics.update(cleanup_reverse_duplicate_triangles(mesh))
-    export_static_fbx(fbx_path)
+    statistics.update(export_static_fbx(fbx_path))
     return {
         "ok": True,
         "fbx_path": str(fbx_path),

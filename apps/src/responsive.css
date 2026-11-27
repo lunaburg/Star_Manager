@@ -1,0 +1,212 @@
+/* Fit logical viewport sizes: 3840x2160 at 300% is only 1280x720 DIP,
+   before subtracting the Windows taskbar. Keep text at the chosen UI size. */
+.sidebar {
+  overflow: hidden;
+}
+
+.sidebar > .brand,
+.sidebar > .nav-secondary {
+  flex: 0 0 auto;
+}
+
+.sidebar > .nav:not(.nav-secondary) {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  align-content: start;
+  grid-auto-rows: 46px;
+}
+
+.sidebar > .nav-secondary {
+  min-height: 52px;
+}
+
+.main {
+  container: main-workspace / inline-size;
+}
+
+.main:has(> .topbar:not(.assembly-topbar):not(.topbar-item-library)) {
+  grid-template-rows: max-content minmax(0, 1fr);
+}
+
+.topbar:not(.assembly-topbar):not(.topbar-item-library) {
+  min-height: 76px;
+  grid-template-columns: minmax(0, 1fr) minmax(160px, .65fr) max-content;
+}
+
+.path-box > button,
+.top-actions > *,
+.launch-bar > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.status-meta > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.view,
+.start-columns > .panel {
+  min-width: 0;
+}
+
+.launch-bar {
+  flex-wrap: wrap;
+}
+
+@container main-workspace (max-width: 1050px) {
+  .topbar:not(.assembly-topbar):not(.topbar-item-library) {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    gap: 8px 12px;
+    padding-block: 10px;
+  }
+
+  .topbar > .path-box {
+    grid-column: 1 / -1;
+  }
+
+  .assembly-topbar {
+    grid-template-columns: minmax(0, 1fr) minmax(220px, .75fr);
+  }
+
+  .assembly-topbar .assembly-hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .assembly-topbar .assembly-character-picker {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .assembly-topbar .assembly-sync-state {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+}
+
+@container main-workspace (max-width: 720px) {
+  .workspace-page {
+    overflow: auto;
+    scrollbar-width: thin;
+  }
+
+  .start-grid {
+    height: auto;
+    min-height: 100%;
+    grid-template-rows: auto auto;
+    overflow: visible;
+  }
+
+  .start-columns {
+    height: auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: 420px 220px;
+    gap: 12px;
+    overflow: visible;
+  }
+
+  .start-columns > .launcher-card {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .mod-management-layout,
+  .character-layout,
+  .card-type-layout,
+  .clothes-card-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(360px, 1fr) minmax(320px, .8fr);
+    height: max(100%, 720px);
+  }
+
+  .overview-grid {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+
+  .overview-stack {
+    min-height: 460px;
+  }
+
+  .settings-page-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 190px minmax(260px, 1fr);
+    height: max(100%, 470px);
+    overflow: auto;
+  }
+
+  .settings-view {
+    overflow: auto;
+  }
+
+  .settings-sidebar {
+    max-height: 190px;
+  }
+
+  .plugin-page {
+    min-height: 740px;
+  }
+
+  .plugin-browser {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 38px minmax(200px, 1fr) minmax(240px, 1fr);
+  }
+
+  .plugin-detail-placeholder {
+    grid-column: 1;
+    grid-row: 3;
+    border-left: 0;
+  }
+
+  .plugin-list-head,
+  .plugin-list > .plugin-row {
+    grid-template-columns: minmax(0, 1fr) 64px 72px 72px;
+  }
+
+  .assembly-topbar {
+    grid-template-columns: minmax(0, 1fr) 180px;
+    padding-inline: 8px;
+  }
+
+  .assembly-topbar-state {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .assembly-topbar-state > span {
+    grid-column: 1;
+  }
+
+  .assembly-topbar-state > button {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    white-space: nowrap;
+  }
+}
+
+@media (max-height: 760px) {
+  .app-shell {
+    padding: calc(var(--titlebar-height) + 8px) 12px 12px;
+    gap: 12px;
+  }
+
+  .sidebar {
+    gap: 10px;
+    padding-block: 10px;
+  }
+
+  .brand {
+    padding-bottom: 4px;
+  }
+
+  .brand-logo {
+    height: 48px;
+  }
+
+  .nav-secondary {
+    padding-top: 6px;
+  }
+}

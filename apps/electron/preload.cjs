@@ -1,20 +1,12 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
-const pendingStartupLogs = [];
-const startupLogListeners = new Set();
-
-ipcRenderer.on("startup:log", (_event, payload) => {
-  if (startupLogListeners.size === 0) {
-    pendingStartupLogs.push(payload);
-    return;
-  }
-  for (const listener of startupLogListeners) listener(payload);
-});
-
 function loadStartupWallpaper() {
   try {
     const result = ipcRenderer.sendSync("settings:getStartupWallpaper");
     return {
+      uiFontFamily: String(result?.uiFontFamily || "Microsoft YaHei UI"),
+      uiFontFile: String(result?.uiFontFile || ""),
+      uiFontLabel: String(result?.uiFontLabel || ""),
       wallpaperPath: String(result?.wallpaperPath || "").trim(),
       wallpaperType: ["image", "video"].includes(String(result?.wallpaperType || ""))
         ? String(result.wallpaperType)
@@ -30,14 +22,13 @@ const startupWallpaper = loadStartupWallpaper();
 
 contextBridge.exposeInMainWorld("desktopApi", {
   startupWallpaper,
+  prewarmUnityPreview: () => ipcRenderer.invoke("unity-preview:prewarm"),
+  openUnityPreview: (clientId, itemId) => ipcRenderer.invoke("unity-preview:open", clientId, itemId),
+  unityPreviewCommand: (sessionId, command) => ipcRenderer.invoke("unity-preview:command", sessionId, command),
+  closeUnityPreview: (clientId) => ipcRenderer.invoke("unity-preview:close", clientId),
   notifyRendererReady: () => ipcRenderer.send("renderer:ready"),
-  onStartupLog: (callback) => {
-    if (typeof callback !== "function") return () => {};
-    startupLogListeners.add(callback);
-    while (pendingStartupLogs.length) callback(pendingStartupLogs.shift());
-    return () => startupLogListeners.delete(callback);
-  },
-  selectDirectory: (title) => ipcRenderer.invoke("dialog:selectDirectory", title),
+  selectDirectory: (title, defaultPath) => ipcRenderer.invoke("dialog:selectDirectory", title, defaultPath),
+  selectDirectories: (title, defaultPath) => ipcRenderer.invoke("dialog:selectDirectory", title, defaultPath, true),
   selectPackageFile: (title) => ipcRenderer.invoke("dialog:selectPackageFile", title),
   selectUnity3dFile: (title) => ipcRenderer.invoke("dialog:selectUnity3dFile", title),
   selectUnity3dExportPath: (title, defaultName) => ipcRenderer.invoke("dialog:saveUnity3dFile", title, defaultName),
@@ -91,8 +82,24 @@ contextBridge.exposeInMainWorld("desktopApi", {
   launchGameExecutable: (launchType, gameDir) => ipcRenderer.invoke("game:launchExecutable", launchType, gameDir),
   openFbxInBlender: (blenderPath, fbxPath) => ipcRenderer.invoke("blender:openFbx", blenderPath, fbxPath),
   loadSettings: () => ipcRenderer.invoke("settings:load"),
+  getAppUpdateState: () => ipcRenderer.invoke("app-update:state"),
+  checkAppUpdate: () => ipcRenderer.invoke("app-update:check"),
+  downloadAppUpdate: () => ipcRenderer.invoke("app-update:download"),
+  installAppUpdate: () => ipcRenderer.invoke("app-update:install"),
+  ignoreAppUpdate: () => ipcRenderer.invoke("app-update:ignore"),
+  getRuntimeData: () => ipcRenderer.invoke("app-update:runtime"),
+  importLegacyRuntime: () => ipcRenderer.invoke("app-update:import-runtime"),
+  onAppUpdateState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on("app-update:state", listener);
+    return () => ipcRenderer.removeListener("app-update:state", listener);
+  },
+  listSystemFonts: () => ipcRenderer.invoke("fonts:listSystem"),
+  importInterfaceFont: () => ipcRenderer.invoke("fonts:import"),
+  readInterfaceFont: (file) => ipcRenderer.invoke("fonts:read", file),
   saveSettings: (settings) => ipcRenderer.invoke("settings:save", settings),
   backendRequest: (route, options) => ipcRenderer.invoke("backend:request", route, options),
+  cancelBackendRequest: (requestId) => ipcRenderer.send("backend:cancelRequest", requestId),
   remoteCharacterPage: (pageUrl) => ipcRenderer.invoke("remote:characterPage", pageUrl),
   downloadRemoteCharacterCard: (card) => ipcRenderer.invoke("remote:downloadCharacterCard", card),
   backendBaseUrl: process.env.STAR_MANAGER_BACKEND_BASE_URL || "http://127.0.0.1:8765"

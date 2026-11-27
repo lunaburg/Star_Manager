@@ -1,5 +1,9 @@
 # Star_Manager Desktop App
 
+## Windows 安装与自动更新（2026-11-06）
+
+`npm run package:win` 现在生成 NSIS x64 安装包和 GitHub Releases 更新元数据；`npm run package:dir` 保留目录包。设置页可检查、下载和重启更新，并手动导入旧版数据；安装版和目录版都将 runtime 放在 `Star_Manager.exe` 同级。按用户要求不自动迁移旧 AppData 数据。构建后运行 `npm run release:verify`，将安装包、blockmap、latest.yml 一起发布。详见 [自动更新与发布](docs/auto-updates.md)。
+
 This directory contains the maintained Star_Manager desktop application: an Electron shell, a Vue renderer, and a local Python HTTP backend.
 
 Star_Manager is an HS2 / AIS resource manager. It indexes a selected game directory, then presents the data as a local resource library for character cards, zipmods, mod items, thumbnails, diagnostics, and maintenance workflows.
@@ -32,7 +36,6 @@ Current app views:
 - Mods: item browsing, zipmod browsing, filters, detail drawer, diagnostics, and direct/batch maintenance actions.
 - Plugins: BepInEx plugin inventory, metadata, dependencies, process restrictions, diagnostics, and single-plugin enable/disable.
 - Workbench: standalone mod projects, CSV-backed items, Unity3D database-template selection, MainData preprocessing, project resource write-back, and a project-level modal for Sims 4 Package to LOD0 FBX/PNG conversion.
-- Logs: task progress and runtime messages.
 - Settings: manager startup behavior, the bundled default MP4 wallpaper and custom wallpaper selection, automatic database-change checks, local achievements, export defaults, portable dependency-package preferences, favorite-card themes, and Blender path.
 
 The Start page reads and writes the game's UTF-16 `UserData/setup.xml` through Electron IPC. Saving creates a `.bak` backup, atomically replaces the XML, and synchronizes Unity display values in the Windows registry. Launching uses `IPA.exe <target.exe> --launch` when IPA is present and blocks when IPA and BepInEx are detected together.
@@ -97,6 +100,8 @@ Vue renderer
 ```
 
 Development runtime data is normally written under `backend/runtime/`. Packaged builds use a runtime folder beside `Star_Manager.exe`. Runtime SQLite files, card previews, and thumbnail caches are rebuildable indexes, not source files.
+
+Runtime messages are written to `runtime/star-manager.log` instead of a Logs page. Each primary app launch overwrites this UTF-8 file, then appends main-process, renderer/task and owned Python-backend output for the session. A second launch that focuses the existing instance leaves its log intact. See [runtime logging](docs/frontend-ui/runtime-log-layout.md#日志页面移除与文件记录2026-11-14).
 
 ## Backend Boundary
 
@@ -256,6 +261,7 @@ Current task types:
 - `bulk_export_zipmods`
 - `bulk_organize_zipmods`
 - `organize_all_zipmods_by_author`
+- `repack_zipmods_to_store`
 - `bulk_cleanup_duplicate_zipmods`
 - `bulk_delete_zipmods`
 - `bulk_delete_character_cards`
@@ -301,7 +307,7 @@ Packaged builds can use a PyInstaller backend executable from `build/backend/sta
 - `docs/mod_manage/mod_database_change_detection.md`: incremental rebuild behavior and dependency relinking.
 - `docs/mod_manage/character_card_parsing.md`: AIS card PNG payload and dependency parsing notes.
 - `docs/card-metadata-plugin.md`: companion BepInEx plugin for persistent registered `KKEx` metadata.
-- `docs/game-item-probe.md`: BepInEx runtime probe for `ChaListControl`, UniversalAutoResolver, local IDs, and exact game-item mapping.
+- `docs/game-item-probe.md`: BepInEx runtime probe for `ChaListControl`, UniversalAutoResolver, local IDs, exact game-item mapping, and complete-directory scan timing logs.
 - `docs/game-card-loading.md`: selective character-card loading through the existing BepInEx probe, native copy boundaries, and verification limits.
 - `docs/packaging-windows.md`: Windows packaging flow and verification commands.
 

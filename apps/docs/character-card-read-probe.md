@@ -17,6 +17,70 @@
 | 可选资源调用 | `AssetBundle.LoadAsset*`、`LoadAllAssets*`，默认关闭 |
 | 目标插件回调 | 运行时反射挂接 `HS2ABMX` 的 `KKABMX.Core.BoneController.OnReload`；挂接 `HS2_OverlayMods` 的 `KoiSkinOverlayX.KoiSkinOverlayController.OnChaFileLoaded`、`OnCoordinateBeingLoaded`、`OnReload` |
 
+## 人物卡目录加载追踪（0.3.1）
+
+### 0.3.2 自动采样
+
+独立探针默认在 `CreateList` 或 `SetData` 执行时采样。列表停止刷新约 1 秒后写入
+`recordType=directory_trace`，其中 `mode=automatic`。持续活动约每 10 秒写入一次，退出游戏时保存剩余记录。
+`createListCalls=0` 可用于查找首屏完成后的滚动样本。
+
+自动汇总记录目录、行绑定、PNG 读取和 `ChangeTextureFromByte` 的次数与耗时，只统计有列表工作的帧。
+每条保留最慢的 8 个达到 17 ms 的帧及其阶段耗时。行绑定与纹理转换存在调用嵌套，帧时间还包含该帧的
+其他游戏工作。可用 `Capture/AutoTraceCharacterCardDirectory=false` 关闭自动采样，继续通过下面的接口手动采样。
+
+### 手动采样和观测点
+
+REA 静态分析确认人物卡目录由 `CharaCustom.CustomCharaScrollController.CreateList` 建立列表，
+虚拟列表在 `OnUpdate` 中创建/复用行，`CustomCharaScrollViewInfo.SetData` 为可见行读取
+`PngFile.LoadPngBytes` 并调用 `PngAssist.ChangeTextureFromByte`。因此卡片数量增加时，目录卡顿可能来自
+列表建立、可见缩略图 PNG 解码、PNG 到 Unity 纹理的同步转换，不能仅凭完整 `ChaFile.LoadFile` 判断。
+
+探针 0.3.0 增加了动态 Harmony 观测点：
+
+| 类型 | 观测方法 |
+| --- | --- |
+| 目录控制器 | `CharaCustom.CustomCharaScrollController.CreateList`、`OnUpdate` |
+| 可见行 | `CharaCustom.CustomCharaScrollViewInfo.SetData` |
+| 缩略图 | `PngFile.LoadPngBytes`、`PngAssist.ChangeTextureFromByte` |
+| 虚拟列表（存在时） | `SuperScrollView.LoopListView2.InitListViewAndSize`、`ReSetListItemCount`、`NewListViewItem` |
+
+观测通过 `POST /api/directory-trace/start` 和 `POST /api/directory-trace/stop` 控制。追踪期间不逐条写
+PNG 或行记录，只累加计数器和 Stopwatch；停止时写一条 `directory_trace` 汇总，以及 started/stopped
+两个 `directory_trace_event`。汇总包含 `totalCards`、`createListMs`、`visibleRows`、`pngCalls`、
+`pngBytes`、`pngDecodeMs`、`textureApplyMs`、`fullChaFileLoadCalls` 和 GC 前后值。
+探针 0.3.1 另外写入 `cardLoadMethods`，按完整卡片读取方法签名聚合 `count`、`throwCount`、
+`totalMs`、`avgMs`、`maxMs`、线程 ID 和最多 8 个轻量参数摘要。该聚合在详细 `ChaFile` 状态捕获
+之前执行，因此即使重型 `method_call` 审计失败，也能保留目录期间 `LoadFile`、`LoadFileLimited`、
+`LoadCharaFile` 和 `LoadFromBytes` 的来源与耗时统计。
+`totalCards` 会从 `CreateList` 的数组/集合参数、返回值或控制器常见列表字段中推断，无法推断时为 0，
+不能把 0 解读为目录为空。
+
+首次实机挂接 0.3.0 时发现，HS2 的 `CreateList(List<CustomCharaFileInfo>)` 返回 `void`；通用
+Harmony Finalizer 若声明 `__result` 会被 HarmonyX 拒绝，导致整组目录补丁无法编译。修正版已将通用
+目录补丁改为不读取返回值，并仅对非 `void` 的 `PngFile.LoadPngBytes` 通过独立 Postfix 读取结果。
+重新编译结果为 0 警告、0 错误；必须重启游戏后才能验证新的 `session_started.patchedMethods` 和
+`directory_trace` 记录。
+
+修正版重启实测（2026-10-25）已在 `session_started.directoryTraceMethods` 中发现并挂接 10 个目标：
+`CreateList`、`OnUpdate`、`SetData`、`ChangeTextureFromByte`、3 个循环列表方法和 3 个
+`LoadPngBytes` 重载。该次会话没有 `directory_trace`，因为追踪接口没有在目录打开前后执行 start/stop；
+因此不能把这次目录操作的耗时归因到某个阶段。同期缩略图缓存日志显示排队 660、解码 315、工作线程解码
+约 392 ms、上传约 50 ms、原生回退墙钟约 8.3 s，这只能作为缓存插件的旁证，不能替代目录探针汇总。
+
+推荐实机步骤：
+
+1. 启动游戏后调用 `/api/directory-trace/start`。
+2. 在 HS2 中打开目标人物卡目录，等待列表首次显示；不要在追踪期间反复切换目录。
+3. 立即调用 `/api/directory-trace/stop`，读取最新 `recordType=directory_trace`。
+4. 对比 `createListMs`、`pngDecodeMs`、`textureApplyMs` 与 `visibleRows`，再用 Procmon/ETW 过滤
+   `HoneySelect2.exe` 复核文件读取和磁盘等待。
+
+该记录是游戏方法层和 Unity 纹理转换层的运行时证据。它不等于磁盘 I/O 事件，也不证明某个插件一定
+负责 PNG 文件读取；`PngFile` 具体实现、Unity 原生纹理上传和压缩包解码仍需结合 Procmon/ETW、
+Unity Profiler 或更低层的特定目标探针验证。追踪开关 `Capture/TraceCharacterCardDirectory` 默认为
+`true`，但只有显式 start 后才采样，关闭后不会影响原有卡片读取审计。
+
 每次人物卡方法调用会记录：
 
 - 实际方法签名、参数摘要、线程和耗时；
@@ -40,6 +104,31 @@ GET /api/logs?recordType=plugin_callback&limit=50
 ABMX -> HS2ABMX -> KKABMPlugin.ABMData
 KSOX -> HS2_OverlayMods -> KSOX
 ```
+
+## 2026-10-25：0.3.1 目录追踪实机结果
+
+使用 0.3.1 在 `E:\game\HoneySelect 2 DX - TSYMQ` 追踪 124 张人物卡目录，追踪窗口为
+`20261025T114448449Z-1`。`CreateList` 执行 2 次、累计 `1215.631 ms`；虚拟列表更新 17 次，
+可见行绑定 51 次；PNG 解码 144 次、累计 `302.046 ms`，纹理上传 48 次、累计 `1410.082 ms`。
+
+更关键的是，目录窗口内完整卡片读取共 675 次，全部位于线程 1，且没有异常：
+
+| 方法 | 次数 | 累计耗时 | 平均耗时 |
+| --- | ---: | ---: | ---: |
+| `LoadCharaFile(String, Byte, Boolean, Boolean)` | 135 | 5936.122 ms | 43.971 ms |
+| `LoadCharaFile(Stream, Boolean, Boolean)` | 135 | 5024.631 ms | 37.219 ms |
+| `LoadCharaFile(BinaryReader, Boolean, Boolean)` | 135 | 3729.556 ms | 27.626 ms |
+| `LoadFile(BinaryReader, Int32, Boolean, Boolean)` | 270 | 4114.999 ms | 15.241 ms |
+
+固定的 `135 -> 135 -> 135 -> 270` 数量强烈表明每次路径读取会嵌套打开流、创建二进制读取器，
+再进入卡片区块读取；`LoadFile` 出现两次属于该解析链内部的重复阶段，不能把 675 次当成 675 张卡。
+135 次路径读取高于目录的 124 张，说明目录建立/刷新期间还有重复读取或额外条目，当前汇总尚未按文件路径
+建立直方图。所有调用都在主线程，完整卡片解析和内存分配会直接阻塞目录首屏；本次 GC 托管堆增加
+`539664384` 字节（约 515 MiB）。追踪总时长 `68270.867 ms` 包含用户等待，不能作为纯加载耗时。
+
+这次结果把卡顿重点从“虚拟列表创建”移到了“目录阶段同步完整解析人物卡”。缩略图纹理上传仍是第二个
+可见成本，但 PNG 解码本身较小。后续若要确认 135 次读取对应的具体文件，需要继续把轻量聚合键扩展为
+文件路径哈希或截断路径；不应重新启用逐条完整 `ChaFile` 状态捕获。
 
 ### 骨骼与两类覆盖贴图的选择依据
 

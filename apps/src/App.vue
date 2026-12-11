@@ -53,6 +53,7 @@ const pageComponents = {
   overview: lazyView(() => import("./components/views/OverviewView.vue")),
   characters: lazyView(() => import("./components/views/CharactersView.vue")),
   mods: lazyView(() => import("./components/views/ModsView.vue")),
+  "cloud-mods": lazyView(() => import("./components/views/CloudModsView.vue")),
   plugins: lazyView(() => import("./components/views/PluginsView.vue")),
   workbench: lazyView(() => import("./components/views/WorkbenchView.vue")),
   settings: lazyView(() => import("./components/views/SettingsView.vue")),
@@ -1578,6 +1579,8 @@ const cardMovePrompt = reactive({
   folderBusy: false,
   error: "",
   sourceGender: "",
+  sourceDirectory: "",
+  card: null,
   targetPath: "",
   expanded: new Set(),
   editMode: "",
@@ -1598,6 +1601,7 @@ const bulkDeleteErrorItemsPrompt = reactive({
 const deleteModPrompt = reactive({
   open: false,
   mod: null,
+  busy: false,
   name: "",
   error: "",
   notice: ""
@@ -1803,7 +1807,7 @@ const cardMoveAvailable = computed(() => (
   cardTagFilter.scope !== "library"
   && /^(female|male)(\/|$)/i.test(selectedCardFolder.value)
 ));
-const cardMoveDestinationReady = computed(() => Boolean(cardMovePrompt.targetPath) && cardMovePrompt.targetPath !== selectedCardFolder.value);
+const cardMoveDestinationReady = computed(() => Boolean(cardMovePrompt.targetPath) && cardMovePrompt.targetPath !== cardMovePrompt.sourceDirectory);
 const cardMoveFolderRows = computed(() => flattenManagedMoveTree(cardTree.value));
 const gameDirDisplay = computed(() => paths.gameDir);
 const backendReady = computed(() => backendStatus.value === "ready");
@@ -3465,7 +3469,7 @@ async function handleCardFolderClick(folder) {
   await selectCardFolder(folder.relativePath);
 }
 
-async function loadCardTree() {
+async function loadCardTree({ preserveBulkSelection = false } = {}) {
   cardLibrary.checked = true;
   cardLibrary.loading = true;
   cardLibrary.error = "";
@@ -3508,7 +3512,7 @@ async function loadCardTree() {
     if (result.timings) {
       log(`[Cards Tree Timing] ${JSON.stringify(result.timings)}`);
     }
-    await selectCardFolder(selectedCardFolder.value);
+    await selectCardFolder(selectedCardFolder.value, { preserveBulkSelection });
     log(
       `[Startup] loadCardTree completed in ${formatDurationMs(
         performance.now() - startedAt
@@ -3531,17 +3535,19 @@ async function loadCardTree() {
   }
 }
 
-async function selectCardFolder(relativePath = "") {
+async function selectCardFolder(relativePath = "", { preserveBulkSelection = false } = {}) {
   resetCardLibraryScrollPosition("character");
   const requestId = ++cardListRequestId;
   const libraryScope = cardTagFilter.scope === "library";
   selectedCardFolder.value = libraryScope ? "" : (relativePath || "");
-  selectedCards.value = new Set();
+  if (!preserveBulkSelection) {
+    selectedCards.value = new Set();
+    cardBulkMode.value = false;
+  }
   selectedCardDetailPath.value = "";
   selectedCardProfile.value = null;
   selectedCardDependencies.value = [];
   selectedCardProfileError.value = "";
-  cardBulkMode.value = false;
   cards.value = [];
   cardLibrary.total = null;
   const startedAt = performance.now();
@@ -3579,6 +3585,11 @@ async function selectCardFolder(relativePath = "") {
 
     cardLibrary.validGameDir = true;
     cards.value = mapCharacterCardRows(result.cards);
+    if (preserveBulkSelection) {
+      selectedCards.value = new Set(cards.value.flatMap((card) => (
+        selectedCards.value.has(card.absolutePath) ? [card.absolutePath] : []
+      )));
+    }
     cardLibrary.total = result.total == null ? null : Number(result.total);
     if (result.timings) {
       log(`[Cards List Timing] ${JSON.stringify(result.timings)}`);
@@ -3897,6 +3908,7 @@ function mapZipmodRow(row) {
     author: row.author || "-",
     version: row.version || "-",
     itemCount: row.item_count ?? 0,
+    coverUrl: row.id > 0 && row.item_count > 0 ? backendAssetUrl(`/mods/zipmods/${row.id}/cover`) : "",
     guid: row.guid || row.file_name || String(row.id),
     duplicateZipmodCount: Number(row.duplicate_zipmod_count || 0),
     raw: row
@@ -7233,35 +7245,62 @@ async function confirmKeepDuplicateZipmodCandidate() {
 }
 
 async function deleteSelectedMod() {
-  if (!selectedMod.value) return;
-  deleteModPrompt.mod = selectedMod.value;
-  deleteModPrompt.name = selectedMod.value.name || selectedMod.value.raw?.file_name || String(selectedMod.value.id);
+  const mod = selectedMod.value;
+  if (!mod || deleteModPrompt.busy) return;
+  deleteModPrompt.mod = mod;
+  deleteModPrompt.name = mod.name || mod.raw?.file_name || String(mod.id);
   deleteModPrompt.error = "";
   deleteModPrompt.notice = "";
   deleteModPrompt.open = true;
 }
 
+function closeDeleteModPrompt() {
+  if (deleteModPrompt.busy) return;
+  deleteModPrompt.open = false;
+  deleteModPrompt.mod = null;
+}
+
+async function requestZipmodDeletion(zipmodId, expectedInstall) {
+  const options = { method: "POST" };
+  if (expectedInstall) options.body = { expected_install: expectedInstall };
+  const result = await window.desktopApi?.backendRequest?.(`/mods/zipmods/${zipmodId}/delete`, options);
+  if (!result?.ok) throw new Error(result?.error || (expectedInstall ? "卸载模组失败" : "删除模组失败"));
+  log(`[Mods] ${result.message || "zipmod deleted"}`);
+  return result;
+}
+
+async function uninstallCloudMod(entry) {
+  const gameDir = paths.gameDir;
+  const id = entry.local_zipmod_id;
+  const result = await requestZipmodDeletion(id, { game_dir: gameDir, guid: entry.guid, version: entry.version });
+  if (!result.queued && gameDir === paths.gameDir) {
+    modDatabase.checked = false;
+    invalidateItemBrowserRows();
+    if (selectedMod.value?.id === id) {
+      selectedModDiagnostics.value = null;
+      selectedMod.value = null;
+    }
+    if (activeView.value === "mods") {
+      void refreshModDatabaseList().catch((error) => log(`[Mods Error] ${error.message}`));
+    }
+  }
+  return result;
+}
+
 async function confirmDeleteSelectedMod() {
-  const mod = deleteModPrompt.mod;
-  if (!mod?.id) return;
+  const { mod } = deleteModPrompt;
+  if (!mod?.id || deleteModPrompt.busy || deleteModPrompt.notice) return;
+  deleteModPrompt.busy = true;
   deleteModPrompt.error = "";
   deleteModPrompt.notice = "";
   try {
-    const result = await window.desktopApi?.backendRequest?.(
-      `/mods/zipmods/${mod.id}/delete`,
-      { method: "POST" }
-    );
-    if (!result?.ok) {
-      throw new Error(result?.error || "删除模组失败");
-    }
-    log(`[Mods] ${result.message || "zipmod deleted"}`);
+    const result = await requestZipmodDeletion(mod.id);
     if (result.queued) {
       deleteModPrompt.notice = result.message || "文件被占用，删除请求已排队，解除占用后会自动继续。";
       return;
     }
-    invalidateItemBrowserRows();
     deleteModPrompt.open = false;
-    deleteModPrompt.mod = null;
+    invalidateItemBrowserRows();
     selectedModDiagnostics.value = null;
     selectedMod.value = null;
     await refreshModDatabaseList();
@@ -7269,6 +7308,9 @@ async function confirmDeleteSelectedMod() {
     deleteModPrompt.error = error.message;
     selectedModDiagnosticsError.value = error.message;
     log(`[Mods Error] ${error.message}`);
+  } finally {
+    deleteModPrompt.busy = false;
+    if (!deleteModPrompt.open) closeDeleteModPrompt();
   }
 }
 
@@ -8738,6 +8780,7 @@ const DATABASE_WORKER_TASK_TYPES = new Set([
   "build_card_database",
   "index_single_zipmod",
   "download_card_missing_mods",
+  "download_cloud_mod",
   "import_external_zipmods",
   "organize_all_zipmods_by_author"
 ]);
@@ -9024,6 +9067,12 @@ async function openSceneDirectory(relativePath = "") {
   return openGameDirectory(`UserData\\studio\\scene${suffix}`);
 }
 
+async function revealCardFile(card) {
+  if (!card?.absolutePath) return;
+  const result = await window.desktopApi?.showItemInFolder?.(card.absolutePath);
+  if (!result?.ok) log(`[Cards Error] ${result?.error || "无法打开所在目录"}: ${card.absolutePath}`);
+}
+
 async function pollTask(id, options = {}) {
   const {
     manageBusy = true,
@@ -9222,6 +9271,23 @@ async function submitTaskInBackground(type, overrides = {}, onDone = null, onSta
   return result.task;
 }
 
+function submitCloudModDownload(entry, gameDir, onDone, onStarted) {
+  const selection = entry.remote_id ? { remote_id: entry.remote_id } : { download_url: entry.download_url, sha256: entry.sha256 };
+  return submitTaskInBackground(
+    "download_cloud_mod",
+    { ...selection, game_dir: gameDir },
+    async (task) => {
+      if (task.data?.installed_count > 0 && gameDir === paths.gameDir) {
+        modDatabase.checked = false;
+        invalidateItemBrowserRows();
+        if (activeView.value === "mods") void refreshModDatabaseList();
+      }
+      await onDone(task);
+    },
+    onStarted
+  );
+}
+
 function openCardDependencyExportPrompt() {
   if (selectedCount.value === 0 || isBusy.value) return;
   cardDependencyExportPrompt.targetDir = paths.outputDir || "";
@@ -9281,8 +9347,7 @@ function openCardDeletePrompt() {
   cardDeletePrompt.open = true;
 }
 
-function openSelectedCardDeletePrompt() {
-  const card = selectedCardDetail.value;
+function openSelectedCardDeletePrompt(card = selectedCardDetail.value) {
   if (!card?.relativePath || cardSingleDeletePrompt.busy) return;
   cardSingleDeletePrompt.card = {
     name: card.name,
@@ -9301,16 +9366,18 @@ function selectedCardRelativePaths() {
     .filter(Boolean);
 }
 
-function openCardMovePrompt() {
-  if (selectedCount.value === 0 || cardMovePrompt.busy) return;
-  const sourceGender = selectedCardFolder.value.split("/")[0]?.toLowerCase() || "";
+function openCardMovePrompt(card = null) {
+  if (cardMovePrompt.busy || cardMovePrompt.folderBusy || (!card && selectedCount.value === 0)) return;
+  const sourceDirectory = card
+    ? card.relativePath.slice(0, card.relativePath.lastIndexOf("/"))
+    : selectedCardFolder.value;
+  const sourceGender = sourceDirectory.split("/")[0].toLowerCase();
   if (!/^(female|male)$/.test(sourceGender)) return;
+  cardMovePrompt.card = card;
+  cardMovePrompt.sourceDirectory = sourceDirectory;
   cardMovePrompt.sourceGender = sourceGender;
   const managedPaths = collectManagedFolderPaths(cardTree.value, [], sourceGender);
-  const currentPath = new RegExp(`^${sourceGender}(\\/|$)`, "i").test(selectedCardFolder.value)
-    ? selectedCardFolder.value
-    : "";
-  cardMovePrompt.targetPath = currentPath || managedPaths[0] || "";
+  cardMovePrompt.targetPath = sourceDirectory;
   cardMovePrompt.expanded = new Set(managedPaths);
   cardMovePrompt.editMode = "";
   cardMovePrompt.nameDraft = "";
@@ -9321,6 +9388,7 @@ function openCardMovePrompt() {
 function closeCardMovePrompt() {
   if (cardMovePrompt.busy || cardMovePrompt.folderBusy) return;
   cardMovePrompt.open = false;
+  cardMovePrompt.card = null;
   cardMovePrompt.editMode = "";
   cardMovePrompt.error = "";
 }
@@ -9387,6 +9455,14 @@ async function submitCardMoveFolderEdit() {
       await loadCardTree();
       return;
     }
+    if (isRename && cardMovePrompt.card && (
+      cardMovePrompt.sourceDirectory === oldPath || cardMovePrompt.sourceDirectory.startsWith(`${oldPath}/`)
+    )) {
+      cardMovePrompt.open = false;
+      cardMovePrompt.card = null;
+      await loadCardTree({ preserveBulkSelection: true });
+      return;
+    }
     await refreshCardTreeStructure();
     cardMovePrompt.expanded = new Set(collectManagedFolderPaths(cardTree.value, [], cardMovePrompt.sourceGender));
     cardMovePrompt.targetPath = nextPath;
@@ -9399,28 +9475,33 @@ async function submitCardMoveFolderEdit() {
   }
 }
 
-async function submitBulkMoveCharacterCards() {
-  if (selectedCount.value === 0 || cardMovePrompt.busy) return;
-  const cardPaths = selectedCardRelativePaths();
-  if (cardPaths.length !== selectedCount.value) {
-    cardMovePrompt.error = "选中的人物卡已发生变化，请退出多选后重试。";
-    return;
-  }
-  if (!cardMovePrompt.targetPath) {
-    cardMovePrompt.error = "请选择目标目录。";
-    return;
-  }
-  if (cardMovePrompt.targetPath === selectedCardFolder.value) {
-    cardMovePrompt.error = "请选择不同于当前目录的目标目录。";
-    return;
-  }
+async function submitCardMove() {
+  if (cardMovePrompt.busy || cardMovePrompt.folderBusy || !cardMoveDestinationReady.value) return;
+  const { card, targetPath } = cardMovePrompt;
 
   cardMovePrompt.busy = true;
   cardMovePrompt.error = "";
   try {
+    if (card) {
+      const result = await window.desktopApi?.backendRequest?.("/library/cards/move", {
+        method: "POST",
+        body: { game_dir: paths.gameDir, path: card.relativePath, target_directory: targetPath }
+      });
+      if (!result?.ok) throw new Error(result?.error || "人物卡移动失败");
+      cardMovePrompt.open = false;
+      cardMovePrompt.card = null;
+      await loadCardTree({ preserveBulkSelection: true });
+      cardMovePrompt.busy = false;
+      return;
+    }
+
+    const cardPaths = selectedCardRelativePaths();
+    if (!cardPaths.length || cardPaths.length !== selectedCount.value) {
+      throw new Error("选中的人物卡已发生变化，请退出多选后重试。");
+    }
     await submitTaskInBackground(
       "bulk_move_character_cards",
-      { card_paths: cardPaths, target_directory: cardMovePrompt.targetPath },
+      { card_paths: cardPaths, target_directory: targetPath },
       async (task) => {
         cardMovePrompt.busy = false;
         if (task.status === "completed") {
@@ -9478,6 +9559,21 @@ function toggleCardSelection(id) {
 
 function handleCardClick(card) {
   if (!card) return;
+  void selectCharacterCardDetail(card);
+  if (cardBulkMode.value) {
+    toggleCardSelection(card.absolutePath);
+  } else {
+    characterSideMode.value = "detail";
+  }
+}
+
+function openCharacterCardDetails(card, tab) {
+  characterSideMode.value = "detail";
+  cardDetailTab.value = tab;
+  if (selectedCardDetail.value !== card) return selectCharacterCardDetail(card);
+}
+
+function selectCharacterCardDetail(card) {
   cardLoadPrompt.open = false;
   cardLoadPrompt.error = "";
   cardLoadNotice.type = "";
@@ -9504,12 +9600,7 @@ function handleCardClick(card) {
   cardDependencyRemote.busyGuids = {};
   cardDependencyRemote.notices = {};
   selectedCardDetailPath.value = card.absolutePath;
-  loadSelectedCardProfile(card);
-  if (cardBulkMode.value) {
-    toggleCardSelection(card.absolutePath);
-  } else {
-    characterSideMode.value = "detail";
-  }
+  return loadSelectedCardProfile(card);
 }
 
 async function replaceSelectedCardCover() {
@@ -10105,22 +10196,27 @@ async function toggleCardDependencyDownload(dependency) {
   return toggleCardDependencyDownloadTask(taskId, [guid]);
 }
 
+async function controlRemoteModTask(taskId, action) {
+  const result = await window.desktopApi?.backendRequest?.(`/tasks/${encodeURIComponent(taskId)}/control`, {
+    method: "POST",
+    body: { action }
+  });
+  if (result?.ok) applyTask(result.task);
+  return result;
+}
+
 async function toggleCardDependencyDownloadTask(taskId, guids = cardDependencyRemote.taskGuids[taskId] || []) {
   const normalizedTaskId = String(taskId || "").trim();
   if (!normalizedTaskId) return false;
   const currentStatus = cardDependencyRemote.statuses[guids[0]] || cardDependencyRemote.allStatus;
   const action = currentStatus === "paused" ? "resume" : "pause";
-  const result = await window.desktopApi?.backendRequest?.(`/tasks/${encodeURIComponent(normalizedTaskId)}/control`, {
-    method: "POST",
-    body: { action }
-  });
+  const result = await controlRemoteModTask(normalizedTaskId, action);
   if (!result?.ok) {
     const nextNotices = { ...cardDependencyRemote.notices };
     for (const guid of guids) nextNotices[guid] = result?.error || "无法控制下载";
     cardDependencyRemote.notices = nextNotices;
     return false;
   }
-  applyTask(result.task);
   return true;
 }
 
@@ -10128,10 +10224,7 @@ async function cancelCardDependency(dependency) {
   const guid = normalizeCardDependencyGuid(dependency);
   const taskId = cardDependencyRemote.taskIds[guid];
   if (!taskId) return false;
-  const result = await window.desktopApi?.backendRequest?.(`/tasks/${encodeURIComponent(taskId)}/control`, {
-    method: "POST",
-    body: { action: "cancel" }
-  });
+  const result = await controlRemoteModTask(taskId, "cancel");
   if (!result?.ok) {
     cardDependencyRemote.notices = {
       ...cardDependencyRemote.notices,
@@ -10139,7 +10232,6 @@ async function cancelCardDependency(dependency) {
     };
     return false;
   }
-  applyTask(result.task);
   return true;
 }
 
@@ -11007,7 +11099,7 @@ async function submitSelectedCardDelete() {
     if (!result?.ok) throw new Error(result?.error || "人物卡删除失败");
     cardSingleDeletePrompt.open = false;
     log(`[Cards] 人物卡已移入回收站：${card.relativePath}`);
-    await loadCardTree();
+    await loadCardTree({ preserveBulkSelection: true });
   } catch (error) {
     cardSingleDeletePrompt.error = error.message;
     log(`[Cards Error] ${error.message}`);
@@ -11172,6 +11264,9 @@ const appCtx = reactive({
   activeView,
   backendStatus,
   cardBrowserMode,
+  submitCloudModDownload,
+  controlRemoteModTask,
+  uninstallCloudMod,
   analyzeDuplicateZipmods,
   achievements,
   achievementPreferences,
@@ -11411,6 +11506,8 @@ const appCtx = reactive({
   loadStartPluginSettings,
   toggleStartPlugin,
   handleCardClick,
+  openCharacterCardDetails,
+  revealCardFile,
   handleCardFolderClick,
   handleModTableScroll,
   captureModTableScrollPosition,
@@ -11685,7 +11782,6 @@ const appCtx = reactive({
   submitBulkDeleteZipmods,
   submitBulkDeleteCharacterCards,
   submitBulkAddCharacterCardTags,
-  submitBulkMoveCharacterCards,
   submitCardMoveFolderEdit,
   beginCardMoveFolderEdit,
   closeCardMovePrompt,
@@ -11801,7 +11897,7 @@ watch(backendStatus, (status, previousStatus) => {
           v-for="view in views"
           :key="view.id"
           class="nav-entry"
-          :class="{ active: activeView === view.id, 'nav-entry--cards': view.id === 'characters', 'nav-entry--mods': view.id === 'mods' }"
+          :class="{ active: activeView === view.id || (view.id === 'mods' && activeView === 'cloud-mods'), 'nav-entry--cards': view.id === 'characters', 'nav-entry--mods': view.id === 'mods' }"
         >
           <button
             class="nav-main-button"
@@ -11845,21 +11941,32 @@ watch(backendStatus, (status, previousStatus) => {
           </button>
           <div v-if="view.id === 'mods'" class="nav-library-mode-actions" role="group" aria-label="模组浏览模式">
             <button
+              class="nav-card-type-button nav-cloud-mods-button"
+              :class="{ active: activeView === 'cloud-mods' }"
+              type="button"
+              aria-label="云端下载模组"
+              title="云端下载模组"
+              :aria-pressed="activeView === 'cloud-mods'"
+              @click="activeView = 'cloud-mods'"
+            >
+              <img :src="remoteCardTypeIcon" alt="" aria-hidden="true">
+            </button>
+            <button
               class="nav-library-mode-button"
-              :class="{ active: libraryMode === 'mods' }"
+              :class="{ active: activeView !== 'cloud-mods' && libraryMode === 'mods' }"
               type="button"
               aria-label="mods"
               title="模组浏览"
-              :aria-pressed="libraryMode === 'mods'"
+              :aria-pressed="activeView !== 'cloud-mods' && libraryMode === 'mods'"
               @click="activeView = 'mods'; setLibraryMode('mods')"
             ><img class="nav-library-mode-image" :src="modBrowserIcon" alt="" aria-hidden="true"></button>
             <button
               class="nav-library-mode-button"
-              :class="{ active: libraryMode === 'items' }"
+              :class="{ active: activeView !== 'cloud-mods' && libraryMode === 'items' }"
               type="button"
               aria-label="items"
               title="物品浏览"
-              :aria-pressed="libraryMode === 'items'"
+              :aria-pressed="activeView !== 'cloud-mods' && libraryMode === 'items'"
               @click="activeView = 'mods'; setLibraryMode('items')"
             ><img class="nav-library-mode-image" :src="itemBrowserIcon" alt="" aria-hidden="true"></button>
           </div>
@@ -11929,7 +12036,7 @@ watch(backendStatus, (status, previousStatus) => {
       </nav>
     </aside>
 
-    <main class="main" :class="{ 'overview-main': activeView === 'overview', 'mod-library-main': activeView === 'mods' && !isItemLibraryView, 'assembly-mode-main': assemblyUiActive, 'item-library-main': isItemLibraryView && !assemblyMode, 'character-library-main': activeView === 'characters', 'plugin-library-main': activeView === 'plugins', 'workbench-main': activeView === 'workbench', 'settings-main': activeView === 'settings', 'trash-main': activeView === 'trash' }">
+    <main class="main" :class="{ 'overview-main': activeView === 'overview', 'mod-library-main': activeView === 'mods' && !isItemLibraryView, 'cloud-mods-main': activeView === 'cloud-mods', 'assembly-mode-main': assemblyUiActive, 'item-library-main': isItemLibraryView && !assemblyMode, 'character-library-main': activeView === 'characters', 'plugin-library-main': activeView === 'plugins', 'workbench-main': activeView === 'workbench', 'settings-main': activeView === 'settings', 'trash-main': activeView === 'trash' }">
       <header v-if="activeView === 'start' || isItemLibraryView" class="topbar" :class="{ 'assembly-topbar': assemblyUiActive, 'topbar-item-library': isItemLibraryView && !assemblyMode }">
         <div v-if="isItemLibraryView && !assemblyUiActive" class="topbar-item-kind-heading">
           <button type="button" class="topbar-kind-clear" :class="{ active: !itemFilters.kind }" @click="clearTopbarKindFilter">全部</button>
@@ -12349,10 +12456,7 @@ watch(backendStatus, (status, previousStatus) => {
         <div v-if="cardMovePrompt.open" class="prompt-backdrop" @click.self="closeCardMovePrompt">
           <div class="prompt-panel card-move-panel" role="dialog" aria-modal="true" aria-labelledby="card-move-title">
             <header class="card-move-head">
-              <div>
-                <span class="card-move-kicker">{{ cardMovePrompt.sourceGender }} card library</span>
-                <strong id="card-move-title">移动人物卡</strong>
-              </div>
+              <strong id="card-move-title">移动人物卡</strong>
               <button type="button" :disabled="cardMovePrompt.busy || cardMovePrompt.folderBusy" aria-label="关闭" @click="closeCardMovePrompt">×</button>
             </header>
 
@@ -12406,8 +12510,8 @@ watch(backendStatus, (status, previousStatus) => {
             <div v-if="cardMovePrompt.error" class="prompt-error">{{ cardMovePrompt.error }}</div>
             <div class="prompt-actions card-move-submit">
               <button type="button" :disabled="cardMovePrompt.busy || cardMovePrompt.folderBusy" @click="closeCardMovePrompt">取消</button>
-              <button type="button" class="primary" :disabled="!cardMoveDestinationReady || cardMovePrompt.busy || cardMovePrompt.folderBusy" @click="submitBulkMoveCharacterCards">
-                {{ cardMovePrompt.busy ? "移动中..." : `移动 ${selectedCount} 张人物卡` }}
+              <button type="button" class="primary" :disabled="!cardMoveDestinationReady || cardMovePrompt.busy || cardMovePrompt.folderBusy" @click="submitCardMove">
+                {{ cardMovePrompt.busy ? "移动中..." : `移动 ${cardMovePrompt.card ? 1 : selectedCount} 张人物卡` }}
               </button>
             </div>
           </div>
@@ -12507,10 +12611,10 @@ watch(backendStatus, (status, previousStatus) => {
           </div>
         </div>
 
-        <div v-if="deleteModPrompt.open" class="prompt-backdrop" @click.self="deleteModPrompt.open = false">
-          <div class="prompt-panel duplicate-delete-confirm-panel">
+        <div v-if="deleteModPrompt.open" class="prompt-backdrop" @click.self="closeDeleteModPrompt">
+          <div class="prompt-panel duplicate-delete-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="delete-mod-title">
             <span class="risk-kicker">文件将进入回收站</span>
-            <strong>删除模组</strong>
+            <strong id="delete-mod-title">删除模组</strong>
             <p class="subtext">将把 zipmod 文件移入 runtime/trash/mods，并移除相关数据库记录。</p>
             <div class="prompt-note duplicate-delete-keep">
               <span>模组</span>
@@ -12523,8 +12627,10 @@ watch(backendStatus, (status, previousStatus) => {
             <div v-if="deleteModPrompt.notice" class="prompt-notice" role="status">{{ deleteModPrompt.notice }}</div>
             <div v-if="deleteModPrompt.error" class="prompt-error">{{ deleteModPrompt.error }}</div>
             <div class="prompt-actions">
-              <button type="button" @click="deleteModPrompt.open = false">{{ deleteModPrompt.notice ? "关闭" : "取消" }}</button>
-              <button v-if="!deleteModPrompt.notice" type="button" class="danger-action" @click="confirmDeleteSelectedMod">确认删除模组</button>
+              <button type="button" :disabled="deleteModPrompt.busy" @click="closeDeleteModPrompt">{{ deleteModPrompt.notice ? "关闭" : "取消" }}</button>
+              <button v-if="!deleteModPrompt.notice" type="button" class="danger-action" :disabled="deleteModPrompt.busy" @click="confirmDeleteSelectedMod">
+                确认删除模组
+              </button>
             </div>
           </div>
         </div>

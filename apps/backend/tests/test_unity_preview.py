@@ -80,6 +80,69 @@ def test_clothes_without_a_complete_texture_pair_does_not_prepare_compositor(sam
     assert not list(request_path.parent.glob("*-mm_base.unity3d"))
 
 
+def test_heel_preview_uses_archive_local_shoe_id_and_joint_transforms(sample):
+    db, archive, write, _ = sample
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE mod_items SET item_id = '0', kind = '247' WHERE id = 42")
+    write({
+        "abdata/list/test.csv": b"247\nID,Name,MainAB,MainData\n0,Selected,chara/main.unity3d,Selected\n",
+        "abdata/list/other.csv": b"247\nID,Name,MainAB,MainData\n9,Other,chara/main.unity3d,Other\n",
+        "manifest.xml": b"""<manifest><guid>test.shoes</guid><AI_HeelsData>
+            <heel id="9"><root vec="0,0.25,0"/></heel>
+            <heel id="0"><root vec="10,0.55,12"/><foot01>
+                <roll vec="40, 5, -6,0" min="0,0,-10" max="35,4,10"/>
+                <move vec="1,2,3"/><scale vec="0.95,1,1.05"/>
+            </foot01><foot02/><toes01 fixed="false"><roll vec="-25,0,0"/></toes01></heel>
+        </AI_HeelsData></manifest>""",
+    })
+    original = hashlib.sha256(archive.read_bytes()).digest()
+
+    result = preview.prepare_unity_item_preview(42, db)
+    assert result["ok"], result
+    request = json.loads(Path(result["requestPath"]).read_text(encoding="utf8"))
+    pose = request["heelPose"]
+    assert request["clothingKind"] == 247
+    assert pose["enabled"] is True
+    assert pose["rootHeight"] == 0.55
+    assert pose["ankle"] == {
+        "fixedRotation": False,
+        "move": {"x": 1, "y": 2, "z": 3},
+        "scale": {"x": 0.95, "y": 1, "z": 1.05},
+        "roll": {"x": 40, "y": 5, "z": -6},
+        "rollMin": {"x": 0, "y": 0, "z": -10},
+        "rollMax": {"x": 35, "y": 4, "z": 10},
+    }
+    assert pose["foot"]["scale"] == {"x": 1, "y": 1, "z": 1}
+    assert pose["toes"]["fixedRotation"] is True
+    assert pose["toes"]["roll"]["x"] == -25
+    assert hashlib.sha256(archive.read_bytes()).digest() == original
+
+
+@pytest.mark.parametrize(("kind", "entries"), [
+    ("247", ""),
+    ("247", '<heel id="9"/><heel id="7"/>'),
+    ("247", '<heel id="8"/><heel id="8"/><heel id="7"/>'),
+    ("247", '<heel id="x"/><heel id="7"/>'),
+    ("247", '<heel id="7">'),
+    ("240", '<heel id="7"/>'),
+])
+def test_heel_preview_ignores_unregistered_or_malformed_heel_data(sample, kind, entries):
+    db, _, write, _ = sample
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE mod_items SET kind = ? WHERE id = 42", (kind,))
+    write({
+        "abdata/list/test.csv": (
+            f"{kind}\nID,Name,MainAB,MainData\n"
+            "7,Selected,chara/main.unity3d,Selected\n8,Other,chara/main.unity3d,Other\n"
+        ).encode(),
+        "manifest.xml": f"<manifest><guid>test.shoes</guid><AI_HeelsData>{entries}</AI_HeelsData></manifest>",
+    })
+    result = preview.prepare_unity_item_preview(42, db)
+    assert result["ok"], result
+    request = json.loads(Path(result["requestPath"]).read_text(encoding="utf8"))
+    assert "heelPose" not in request
+
+
 def test_mannequin_hair_uses_the_game_shader_without_a_hair_mod_in_the_index(sample):
     db, _, write, root = sample
     shader = root / "game/abdata/chara/hair_shader_mat.unity3d"

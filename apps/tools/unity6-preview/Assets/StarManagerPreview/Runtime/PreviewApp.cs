@@ -455,6 +455,7 @@ namespace StarManager.Unity6Preview
             if (useFallback) SetFallback(true);
             report.mannequinHairAsset = "";
             report.mannequinHairCacheHit = false;
+            report.mannequinHeelPoseApplied = false;
             if (IsFemalePose) ApplyMannequinHair();
             garmentFrame = ModelInspection.Measure(model);
             if (IsFemalePose)
@@ -469,7 +470,7 @@ namespace StarManager.Unity6Preview
                 try
                 {
                     if (hairPreview ? mannequin.FitHair(model, request.hairWeights)
-                        : mannequin.Fit(model, mainBundle.LoadAsset<TextAsset>("additional_bones")))
+                        : mannequin.Fit(model, mainBundle.LoadAsset<TextAsset>("additional_bones"), request, report, compatibilityAssets))
                     {
                         mannequinFrame = hairPreview ? mannequin.HeadBounds : ModelInspection.Measure(model, mannequin.Root);
                         report.mannequinSkinShaders = mannequin.ApplySkin(request, compatibilityAssets);
@@ -479,6 +480,7 @@ namespace StarManager.Unity6Preview
                 catch (Exception error)
                 {
                     mannequin.Clear();
+                    report.mannequinHeelPoseApplied = false;
                     Debug.LogWarning("Could not fit preview mannequin: " + error.Message);
                 }
             }

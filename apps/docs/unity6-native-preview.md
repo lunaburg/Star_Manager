@@ -201,6 +201,14 @@ Furuta Yuka 的原睫毛贴图 `c_t_eyelash_012` 将覆盖率存于红色通道�
 
 隔离 Built-in / D3D11 Player 实测 2BdlcTop、Kafka coat、两款头发、Studio 道具和地图，并覆盖四骨绑定、模特切换、相机复位和 Player 复用。正面同取景前后对比及斜侧截图位于 `apps/artifacts/mannequin-standing-pose/`，GPU 回归位于 `apps/artifacts/unity-embedded-1795150023873/`。隔离 Electron 使用开发 Player 验证了实际头发预览的自动首帧、模特开关、截图和页面返回复用，记录位于 `apps/artifacts/unity-preview-ui-1795150188991/`。
 
+### 高跟鞋试穿（2026-12-11）
+
+女性鞋（`Kind=247`）按包内 CSV 的原始物品 ID 读取本 zipmod `manifest.xml` 的 `AI_HeelsData`，包括原始 ID 0。登记顺序和非法 ID 的处理沿用 HS2 Next 的 `HeelsData`。没有对应条目的鞋沿用普通站姿。
+
+Player 参考 HS2 Next 的 `HeelsLift` 和 `HeelsFoot`，抬升 `cf_N_height`，按顺序应用双侧脚踝、脚掌和脚趾的局部位移、缩放、固定朝向和带限幅的逐轴旋转。模特与鞋共用这套骨架，模特皮肤使用现有四骨数据重新烘焙。每次试穿从模板实例生成一次高跟姿态，切到单件时恢复鞋的原始骨骼绑定。
+
+D3D11 对比了鱼嘴高跟 16570、厚底鱼嘴高跟 16501 和低跟鞋 10936。三款鞋切回试穿及重复加载后的画面逐字节一致。单件模式、普通靴 469 和上衣 15621 的对照截图与修复前逐字节一致。56 项后端测试通过，另用隔离 HTTP 接口验证了这五个真实物品的预览请求。开发 Player 已更新托管程序集，现有安装版需重新打包才能使用修复。 [侧视对照](../artifacts/high-heel-preview-compare/side-by-side.jpg)
+
 ### 模特身体补光（2026-11-20）
 
 所有显示模特的预览共用身体皮肤柔光。头颈保留共用基础补光，身体柔光在颈圈附近衰减，从锁骨向胸口和四肢平滑增强。站姿资源的 28 对颈圈顶点及法线逐字节相同。柔光中心上移后，红裙的胸口、手臂和腿部取样进一步提亮，脸部和裙面取样一致。红裙、T020、发型近景、女姿势及无模特道具的实测见 `apps/artifacts/unity-embedded-1795175952462/`。

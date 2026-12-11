@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import struct
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ from star_manager.services.builtin_database import (
     _decode_list_payload, _payload_rows, _read_text_asset, _row_fields, _text,
 )
 from star_manager.services.mod_database_assets import (
-    ZIPMOD_MEMBER_READ_ERRORS, UnityPy, _decompress_unity_block_info,
+    ZIPMOD_MEMBER_READ_ERRORS, UnityPy, _decompress_unity_block_info, read_items_from_csv,
 )
 from star_manager.services.mod_database_core import DEFAULT_DB_PATH
 from star_manager.services.mod_database_queries import (
@@ -60,6 +61,7 @@ CLOTHES_TEXTURE_KEYS = (
     ("MainTex03", "ColorMask03Tex"),
 )
 CLOTHING_KINDS = frozenset(str(kind) for kind in range(240, 248))
+FEMALE_SHOE_KIND = "247"
 _texture_cache_lock = Lock()
 _preview_lzma_lock = Lock()
 _logger = logging.getLogger(__name__)
@@ -635,6 +637,91 @@ def _csv_context(data: bytes, item_id: str) -> dict:
     return {k: v.strip() for k, v in selected[0].items()}
 
 
+def _heel_vector(element: ET.Element | None, attr: str, default: float = 0) -> dict[str, float]:
+    values = element.get(attr, "").split(",", 3)[:3] if element is not None else []
+    try:
+        x, y, z = map(float, values)
+        if all(abs(value) <= 3.4028234663852886e38 for value in (x, y, z)):
+            return {"x": x, "y": y, "z": z}
+    except (ValueError, OverflowError):
+        pass
+    return dict.fromkeys(("x", "y", "z"), default)
+
+
+def _heel_joint(element: ET.Element | None) -> dict:
+    # An absent joint keeps the zero-valued fields used by HS2 Next.
+    if element is None:
+        return {}
+    roll = element.find("roll")
+    return {
+        "fixedRotation": "fixed" in element.attrib,
+        "move": _heel_vector(element.find("move"), "vec"),
+        "scale": _heel_vector(element.find("scale"), "vec", 1),
+        "roll": _heel_vector(roll, "vec"),
+        "rollMin": _heel_vector(roll, "min"),
+        "rollMax": _heel_vector(roll, "max"),
+    }
+
+
+def _heel_id(value: str) -> int | None:
+    value = value.strip()
+    if re.fullmatch(r"[+-]?[0-9]+", value):
+        try:
+            number = int(value)
+        except ValueError:
+            return None
+        if -(2**31) <= number < 2**31:
+            return number
+    return None
+
+
+def _shoe_heel_pose(archive: zipfile.ZipFile, item_id: str) -> dict | None:
+    try:
+        with archive.open("manifest.xml") as manifest:
+            root = ET.parse(manifest).getroot()
+    except (*ZIPMOD_MEMBER_READ_ERRORS, ET.ParseError, LookupError, ValueError):
+        return None
+    data = root.find("AI_HeelsData")
+    if data is None or not (root.findtext("guid") or "").strip():
+        return None
+
+    # Registration is scoped to the archive, including shoe rows outside the active index.
+    shoe_ids = set()
+    for member in archive.infolist():
+        path = member.filename.replace("\\", "/")
+        name = path.casefold()
+        if not (name.startswith("abdata/list/") and name.endswith(".csv") and member.file_size <= MAX_RESOURCE_BYTES):
+            continue
+        try:
+            rows = read_items_from_csv(path, archive.read(member))
+        except ZIPMOD_MEMBER_READ_ERRORS:
+            continue
+        shoe_ids.update(value for row in rows if row.kind == FEMALE_SHOE_KIND
+                        and (value := _heel_id(row.item_id)) is not None)
+
+    selected = _heel_id(item_id)
+    registered = set()
+    for heel in data.findall("heel"):
+        local_id = _heel_id(heel.get("id", "-1"))
+        if local_id is None:
+            break
+        if local_id < 0:
+            continue
+        # HS2 Next stops registration at the first unknown or repeated shoe ID.
+        if local_id not in shoe_ids or local_id in registered:
+            break
+        if local_id == selected:
+            return {
+                "enabled": True,
+                "rootHeight": _heel_vector(heel.find("root"), "vec")["y"],
+                "ankle": _heel_joint(heel.find("foot01")),
+                "foot": _heel_joint(heel.find("foot02")),
+                "toes": _heel_joint(heel.find("toes01")),
+            }
+        registered.add(local_id)
+    return None
+
+
 def _game_resource_path(game: Path, reference: str) -> Path:
     root = (game / "abdata").resolve()
     source = (game / _reference(reference)).resolve()
@@ -851,6 +938,10 @@ def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PA
                 pass
         if clothes:
             request["clothingKind"] = int(kind)
+            if archive and kind == FEMALE_SHOE_KIND:
+                heel_pose = _shoe_heel_pose(archive, str(item["item_id"]))
+                if heel_pose is not None:
+                    request["heelPose"] = heel_pose
             groups = [
                 {"mainTexture": main_tex, "maskTexture": mask_tex}
                 if main_tex not in {"", "0"} and mask_tex not in {"", "0"} else {}

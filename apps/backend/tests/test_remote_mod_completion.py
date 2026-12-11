@@ -1,9 +1,12 @@
+import hashlib
 import io
 import sqlite3
 import sys
 import threading
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from star_manager.services import remote_mod_completion as completion  # noqa: E402
+from star_manager.services import github_mod_catalog as github  # noqa: E402
 
 
 class _FakeResponse:
@@ -297,7 +301,7 @@ class RemoteModCompletionTests(unittest.TestCase):
             barrier = threading.Barrier(3)
             progress_events = []
 
-            def fake_download(candidate, game_root, progress_callback=None, control_callback=None, target_lock=None):
+            def fake_download(candidate, game_root, progress_callback, *_args):
                 thread_ids.add(threading.get_ident())
                 barrier.wait(timeout=5)
                 progress_callback(int(candidate["remote_id"]), 10)
@@ -348,6 +352,74 @@ class RemoteModCompletionTests(unittest.TestCase):
             self.assertEqual(indexing["sample.guid.2"]["phase"], "downloaded")
             self.assertEqual(indexing["sample.guid.2"]["install_progress"], 0)
             self.assertTrue(all(item["phase"] == "completed" for item in progress_events[-1]["file_progress"].values()))
+
+    def test_independent_tasks_share_download_slots_and_serialize_indexing(self):
+        slots = completion.MAX_PARALLEL_DOWNLOADS
+        request_count = slots + 2
+        state_lock = threading.Lock()
+        first_wave_ready = threading.Event()
+        release_downloads = threading.Event()
+        all_waiting_for_index = threading.Event()
+        downloads = 0
+        indexes = 0
+        waiting_for_index = 0
+        peak_downloads = 0
+        peak_indexes = 0
+
+        def fake_download(candidate, _game_dir, progress, *_args):
+            nonlocal downloads, peak_downloads
+            with state_lock:
+                downloads += 1
+                peak_downloads = max(downloads, peak_downloads)
+                if downloads == slots:
+                    first_wave_ready.set()
+            try:
+                self.assertTrue(release_downloads.wait(timeout=5))
+                progress(10, 10)
+                return {**candidate, "target_path": candidate["file_name"], "downloaded_size": 10}
+            finally:
+                with state_lock:
+                    downloads -= 1
+
+        def fake_index(_game_dir, _db, _thumbnail_dir, target, _progress):
+            nonlocal indexes, peak_indexes
+            with state_lock:
+                indexes += 1
+                peak_indexes = max(indexes, peak_indexes)
+            try:
+                self.assertTrue(all_waiting_for_index.wait(timeout=5))
+                return {"guid": target.stem}
+            finally:
+                with state_lock:
+                    indexes -= 1
+
+        def progress(_value, _message, details):
+            nonlocal waiting_for_index
+            if details["phase"] == "install" and not details["current_file"]:
+                with state_lock:
+                    waiting_for_index += 1
+                    if waiting_for_index == request_count:
+                        all_waiting_for_index.set()
+
+        def run_task(number):
+            guid = f"remote.mod.{number}"
+            entry = {"remote_id": 1, "guid": guid, "guid_norm": guid, "version": "1", "file_name": f"{guid}.zipmod", "file_size": 10}
+            return completion._download_and_index_mods(Path("."), [entry], progress, None, Path("unused.sqlite"), Path("."))
+
+        with (
+            patch.object(completion, "_download_candidate", side_effect=fake_download),
+            patch.object(completion, "index_single_zipmod", side_effect=fake_index),
+            ThreadPoolExecutor(max_workers=request_count) as executor,
+        ):
+            futures = [executor.submit(run_task, number) for number in range(request_count)]
+            try:
+                self.assertTrue(first_wave_ready.wait(timeout=5))
+            finally:
+                release_downloads.set()
+            self.assertTrue(all(future.result(timeout=8)["ok"] for future in futures))
+
+        self.assertEqual(peak_downloads, slots)
+        self.assertEqual(peak_indexes, 1)
 
     def test_safe_relative_path_discards_traversal_and_invalid_windows_names(self):
         path = completion._safe_relative_path(
@@ -489,7 +561,7 @@ class RemoteModCompletionTests(unittest.TestCase):
             with zipfile.ZipFile(target, "w") as archive:
                 archive.writestr(
                     "manifest.xml",
-                    "<manifest><guid>sample.guid</guid><name>Sample</name></manifest>",
+                    "<manifest><guid>sample.guid</guid><name>Sample</name><version>1</version></manifest>",
                 )
 
             remote_db = root / "remote.sqlite"
@@ -515,6 +587,67 @@ class RemoteModCompletionTests(unittest.TestCase):
             index.assert_called_once_with(
                 game_dir.resolve(), db_path.resolve(), thumbnail_dir.resolve(), target.resolve(), unittest.mock.ANY,
             )
+
+    def test_same_guid_other_version_is_blocked_for_both_cloud_sources(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            game_dir = root / "HS2"
+            target = game_dir / "mods" / "Daki.zipmod"
+            target.parent.mkdir(parents=True)
+            (game_dir / "HoneySelect2.exe").touch()
+            for path, version in ((target, "1.0.0"), (root / "older.zipmod", "1.0")):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("manifest.xml", f"<manifest><guid>TuBge.Daki</guid><version>{version}</version></manifest>")
+            original = target.read_bytes()
+            older = (root / "older.zipmod").read_bytes()
+            db_path = root / "local.sqlite"
+            thumbnail_dir = root / "thumbnails"
+            index_stats = completion.index_single_zipmod(game_dir, db_path, thumbnail_dir, target)
+            self.assertEqual(index_stats["guid"], "TuBge.Daki")
+            remote_db = root / "remote.sqlite"
+            source = completion.REMOTE_INDEX_SOURCE
+            _remote_db(remote_db, [
+                (i, source, f"{source}{i}.zipmod", f"{i}.zipmod", f"{i}.zipmod", "tubge.daki", "tubge.daki",
+                 "Daki", version, "TuBge", 100, "ok", 1)
+                for i, version in enumerate(("1.0", "1.0.0"), 1)
+            ])
+            github_entry = {
+                "guid": "TUBGE.DAKI", "version": "1.0", "name": "Daki", "author": "TuBge", "item_count": 0,
+                "download_url": f"{github.GITHUB_RELEASE_SOURCE}test/Daki.zipmod", "release_tag": "test",
+                "file_size": len(older), "sha256": hashlib.sha256(older).hexdigest(),
+            }
+            options = {"db_path": db_path, "thumbnail_dir": thumbnail_dir}
+
+            with (
+                patch.object(completion, "DEFAULT_REMOTE_INDEX_PATH", remote_db),
+                patch.object(completion, "load_catalog", return_value=[github_entry]),
+                patch.object(github, "load_catalog", return_value=[github_entry]),
+                patch.object(completion, "_open_remote") as transfer,
+                patch.object(completion, "index_single_zipmod") as reindex,
+            ):
+                better = {row["version"]: row for row in completion.list_betterrepack_mods(str(game_dir), db_path)["entries"]}
+                self.assertTrue(better["1.0.0"]["installed"])
+                self.assertFalse(better["1.0"]["installed"])
+                self.assertEqual(better["1.0"]["conflicting_version"], "1.0.0")
+                remote = github.list_github_mods(str(game_dir), db_path=db_path)["entries"][0]
+                self.assertEqual(remote["conflicting_version"], "1.0.0")
+                for result in (
+                    completion.download_card_missing_mods(str(game_dir), [1], **options),
+                    completion.download_cloud_mod(str(game_dir), github_entry["download_url"], github_entry["sha256"], **options),
+                ):
+                    self.assertFalse(result["ok"])
+                    self.assertIn("1.0.0", result["failures"][0]["error"])
+                same = completion.download_card_missing_mods(str(game_dir), [2], **options)
+                self.assertTrue(same["ok"])
+                self.assertEqual(same["completed"][0]["status"], "already_indexed")
+                self.assertEqual(Path(same["completed"][0]["target_path"]), target)
+                transfer.assert_not_called()
+                reindex.assert_not_called()
+
+            self.assertEqual(target.read_bytes(), original)
+            self.assertFalse((game_dir / "mods" / "Remote").exists())
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT version, file_path FROM zipmods").fetchall(), [("1.0.0", str(target))])
 
 
 if __name__ == "__main__":

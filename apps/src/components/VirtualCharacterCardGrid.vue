@@ -11,7 +11,7 @@ const props = defineProps({
   eagerCount: { type: Number, default: 24 }
 });
 
-const emit = defineEmits(["card-click"]);
+const emit = defineEmits(["card-click", "card-contextmenu"]);
 
 const canvas = ref(null);
 const viewport = reactive({ scrollTop: 0, height: 0, width: 0 });
@@ -141,7 +141,7 @@ watch(
       <div
         v-for="entry in visibleEntries"
         :key="entry.row.id"
-        v-memo="[entry.row, entry.row.missingModCount, isSelected(entry.row), props.favoriteTheme, props.bulkMode]"
+        v-memo="[entry.row, entry.row.missingModCount, entry.row.favorite, entry.row.tags, entry.row.thumbnailUrl, entry.row.modifiedAt, isSelected(entry.row), props.favoriteTheme, props.bulkMode]"
         role="listitem"
         tabindex="0"
         class="char-card"
@@ -154,7 +154,11 @@ watch(
           'bulk-mode': props.bulkMode
         }"
         :aria-pressed="isSelected(entry.row)"
+        aria-haspopup="menu"
         @click="emit('card-click', entry.row)"
+        @contextmenu.prevent="emit('card-contextmenu', entry.row, $event)"
+        @keydown.context-menu.prevent="emit('card-contextmenu', entry.row, $event)"
+        @keydown.shift.f10.prevent="emit('card-contextmenu', entry.row, $event)"
         @keydown.enter.prevent="emit('card-click', entry.row)"
         @keydown.space.prevent="emit('card-click', entry.row)"
       >

@@ -48,6 +48,7 @@ from star_manager.services.mod_database_core import (
     utc_now,
 )
 from star_manager.services.trash import move_to_trash
+from star_manager.services.remote_mod_index import normalize_guid
 from star_manager.services.pending_deletes import (
     enqueue_pending_delete,
     acquire_retry_lock,
@@ -3802,6 +3803,7 @@ def delete_zipmod(
     db_path: Path = DEFAULT_DB_PATH,
     *,
     queue_on_lock: bool = True,
+    expected_install: dict | None = None,
 ) -> dict:
     resolved = db_path.resolve()
     if not resolved.exists() or not resolved.is_file():
@@ -3816,6 +3818,22 @@ def delete_zipmod(
             return {"ok": False, "error": f"Zipmod not found: {zipmod_id}"}
 
         zipmod_path = Path(zipmod["file_path"]).resolve()
+        if expected_install is not None:
+            expected_guid = normalize_guid(expected_install.get("guid"))
+            expected_version = expected_install.get("version")
+            game_dir = expected_install.get("game_dir")
+            if (
+                not isinstance(game_dir, str)
+                or not game_dir
+                or not expected_guid
+                or normalize_guid(zipmod["guid"]) != expected_guid
+                or zipmod["version"] != expected_version
+                or zipmod["scan_status"] != "ok"
+                or not zipmod_path.is_relative_to((Path(game_dir).resolve() / "mods").resolve())
+                or not zipmod_path.is_file()
+                or ("file_path" in expected_install and str(zipmod_path) != expected_install["file_path"])
+            ):
+                return {"ok": False, "error": "The local mod changed. Refresh the cloud mod list and try again."}
         removed = False
         if zipmod_path.is_file():
             trash_metadata = {
@@ -3844,6 +3862,7 @@ def delete_zipmod(
                         "zipmod_path": str(zipmod_path),
                         "zipmod_guid": str(zipmod["guid"] or ""),
                         "db_path": str(resolved),
+                        **({"expected_install": {**expected_install, "file_path": str(zipmod_path)}} if expected_install is not None else {}),
                     },
                     str(exc),
                 )
@@ -5503,7 +5522,9 @@ def _retry_pending_deletes_unlocked() -> dict:
             completed.append({"id": record["id"], "already_completed": True})
             continue
         if zipmod_id is not None:
-            result = delete_zipmod(zipmod_id, db_path=db_path, queue_on_lock=False)
+            result = delete_zipmod(
+                zipmod_id, db_path=db_path, queue_on_lock=False, expected_install=payload.get("expected_install")
+            )
         elif item_id is not None:
             result = delete_mod_item(
                 item_id,

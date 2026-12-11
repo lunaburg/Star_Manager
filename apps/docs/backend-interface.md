@@ -195,6 +195,8 @@ Task states retain a bounded recent message window (400 entries). When older ent
   - Returns item filter options across the indexed mod and builtin item sources. When `game_dir` is supplied, builtin Kind options and the `游戏本体` author option are limited to that selected game directory; without it, builtin options are aggregated across indexed game directories.
 - `GET /mods/thumbnails?path=`
   - Serves a cached thumbnail file from the backend thumbnail cache.
+- `GET /mods/zipmods/:id/cover`
+  - Returns the first available cached thumbnail from the local ZIPMOD's indexed items ordered by item record ID. The response is revalidated using the existing file ETag. Returns 204 when the ZIPMOD has no available cached thumbnail.
 - `GET /mods/items/:id/thumbnail`
   - Serves one item's thumbnail and lazily rebuilds the runtime cache from its source zipmod when the indexed cache path is empty or unavailable. Failed extraction updates the item's thumbnail status and returns an error.
 - `GET /mods/models/:file.glb`
@@ -297,6 +299,9 @@ Direct mutation routes:
 - `POST /library/cards/delete`
   - Body: `{ "game_dir": "D:\\HS2", "path": "female/card.png" }`.
   - Validates one AIS character card, moves the PNG into `runtime/trash/cards`, removes its character-card index row and disposable preview cache, and returns the trash entry ID. The source file is not permanently deleted; restoration and permanent deletion are handled by the trash routes.
+- `POST /library/cards/move`
+  - Body: `{ "game_dir": "D:\\HS2", "path": "female/Old/card.png", "target_directory": "female/New" }`.
+  - Moves one validated AIS character card within its `female` or `male` directory branch and updates its indexed paths. Filename collisions return an error. Moving to the same folder returns `skipped: true`.
 - `POST /mods/zipmods/:id/update-author`
   - Body: `{ "author": "Author name" }`
   - Updates one zipmod `manifest.xml` author.
@@ -314,6 +319,7 @@ Direct mutation routes:
   - Merges a selected duplicate into the current primary zipmod when backend comparison rules allow it.
 - `POST /mods/zipmods/:id/delete`
   - Deletes one zipmod file and related database records. On a Windows sharing violation, returns `ok: true`, `queued: true`, and `pending_delete_id`; the source file and database record remain until the persisted deletion queue can move it into `runtime/trash/mods`.
+  - Cloud uninstall uses the installed row's `local_zipmod_id` and supplies `expected_install: { game_dir, guid, version }`. The current indexed file must match the selected game directory, GUID and version. A queued uninstall also keeps the original file path.
 - `POST /mods/items/:id/import-thumbnail`
   - Body: `{ "image_path": "D:\\path\\image.png" }` for an external PNG, or `{ "image_data": "data:image/png;base64,..." }` for a screenshot captured from the 3D preview. Screenshot payloads are validated as PNG, capped at 2 MB decoded size, and passed through a short-lived runtime file before using the same single-item import path.
   - Imports one thumbnail into the source zipmod and updates the item CSV fields.
@@ -472,9 +478,14 @@ Current task types:
 - `index_single_zipmod`
   - Payload: `{ "game_dir": "D:\\HS2", "zipmod_path": "D:\\HS2\\mods\\Author\\mod.zipmod", "worker_count": 1 }`; the worker count is used when relinking affected character cards.
   - Indexes only the specified zipmod and its item rows. It does not scan, add, remove, or reparse any other zipmod. After indexing, it incrementally relinks only character cards that depend on the affected GUIDs; the workbench uses this task immediately after packaging. The task result includes `card_stats` when a card relink was performed.
+- `download_cloud_mod`
+  - `GET /remote/mods?source=github|betterrepack&game_dir=…&refresh=1` lists one source. GitHub is the default, with a five-minute in-memory catalog cache and `refresh=1` to bypass it. BetterRepack loads active, valid packages from the local read-only remote index, with `item_count: null`. With a game directory, an entry is marked installed and includes `local_zipmod_id` when an indexed file for the same GUID and version exists under its mods directory. `conflicting_version` contains the installed version for a same-GUID, different-version entry and is otherwise `null`.
+  - For GitHub, submit one `download_url` and `sha256` pair from the backend catalog. The downloader follows the resource repository download prefix and GitHub's release-asset CDN, verifies byte count, SHA-256, ZIP CRC, GUID and version, then installs under `mods/Remote/StarManager/<release_tag>/`. For BetterRepack, submit one `remote_id` and the file goes through the existing `mods/Remote/` download and ZIP validation flow. Both sources index the new file and refresh affected card dependencies when the card directory exists. Progress uses the same snapshot contract as `download_card_missing_mods`.
+  - Each submitted selection remains a separate task. The cloud browser keeps a session queue and submits groups of up to three when the previous group's transfers have ended. The cloud and missing-card mod tasks share three transfer slots across the backend process. ZIPMOD indexing and affected-card relinking from those tasks share a write lock, with downloads proceeding independently.
+  - Cloud and missing-card downloads reserve each GUID per game directory through indexing. A different indexed version with an existing local file blocks the transfer. An already indexed match reuses the local file. The installer rechecks before writing the downloaded archive and before indexing it.
 - `download_card_missing_mods`
   - Payload: `{ "game_dir": "D:\\HS2", "remote_ids": [123, 456] }`. The list may contain at most 100 candidates and must contain no more than one candidate for each GUID.
-  - Downloads selected files from the indexed `https://sideload.betterrepack.com/download/AISHS2/` tree into `mods/Remote/`, writing a temporary `.part` file first. Each file is checked for size, ZIP CRC, and manifest GUID before being atomically installed. Existing valid files are also passed through single-zipmod indexing so a missing local database row can be repaired without a full rebuild.
+  - Downloads selected files from the indexed `https://sideload.betterrepack.com/download/AISHS2/` tree into `mods/Remote/`, writing a temporary `.part` file first. Each file is checked for size, ZIP CRC, and manifest GUID and version before being atomically installed. An existing matching file can repair a missing local database row through single-zipmod indexing.
   - Up to 3 selected files are downloaded concurrently. The task then enters a separate installation phase, which runs single-zipmod indexing in order and finally relinks character cards depending on the affected GUIDs when they are indexed. Scene cards do not need a persistent dependency-table relink: their next detail request resolves against the refreshed local mod database. During the download phase, task state exposes `phase_progress`, `downloaded_bytes`, `total_bytes`, and `download_speed_bps` (bytes per second; the frontend displays the cumulative downloaded size from `downloaded_bytes`). During installation, `phase_progress` reports installation progress and download speed is zero. The task result exposes the GUIDs in `affected_mod_guids` and, when applicable, the relink result in `card_stats`. DLLs and scripts inside the archive are never executed. Failed downloads are reported in task `data.failures` and their temporary files are removed. A user cancellation stops the task with status `cancelled` and removes incomplete `.part` files; files already atomically installed before cancellation are not rolled back.
 - `import_external_zipmods`
   - Payload: `{ "game_dir": "D:\\HS2", "source_dir": "D:\\Downloads\\mods" }`

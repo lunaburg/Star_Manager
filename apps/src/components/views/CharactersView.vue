@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
 import LazyThumbnail from "../LazyThumbnail.vue";
 import LoadingAnimation from "../LoadingAnimation.vue";
 import VirtualCharacterCardGrid from "../VirtualCharacterCardGrid.vue";
@@ -17,6 +17,118 @@ const characterCardGrid = ref(null);
 const clothesCardGrid = ref(null);
 const sceneCardGrid = ref(null);
 const cardGridRefs = { character: characterCardGrid, clothes: clothesCardGrid, scene: sceneCardGrid };
+const cardContext = shallowRef(null);
+const cardContextMenu = ref(null);
+const cardContextPosition = ref(null);
+
+function closeCardContext(restoreFocus = false) {
+  const trigger = cardContext.value?.trigger;
+  cardContext.value = null;
+  if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
+}
+
+function cardContextButtons() {
+  return [...(cardContextMenu.value?.querySelectorAll("button:not(:disabled)") || [])];
+}
+
+async function openCardContext(card, event) {
+  const trigger = event.currentTarget;
+  const context = { card, trigger };
+  const anchor = trigger.getBoundingClientRect();
+  const fromPointer = event.type === "contextmenu" && (event.button === 2 || event.clientX || event.clientY);
+  const x = fromPointer ? event.clientX : anchor.left;
+  const y = fromPointer ? event.clientY : anchor.bottom;
+  cardContextPosition.value = null;
+  cardContext.value = context;
+  await nextTick();
+  if (cardContext.value !== context || !cardContextMenu.value) return;
+  const { width, height } = cardContextMenu.value.getBoundingClientRect();
+  const left = Math.max(8, Math.min(x, document.documentElement.clientWidth - width - 8));
+  const top = Math.max(8, Math.min(y, window.innerHeight - height - 8));
+  cardContextPosition.value = { left: `${left}px`, top: `${top}px` };
+  await nextTick();
+  if (cardContext.value === context) cardContextButtons()[0]?.focus({ preventScroll: true });
+}
+
+function onCardContextKeydown(event) {
+  if (event.key === "Escape" || event.key === "Tab") {
+    if (event.key === "Escape") event.preventDefault();
+    closeCardContext(true);
+    return;
+  }
+  const buttons = cardContextButtons();
+  if (!buttons.length) return;
+  const current = buttons.indexOf(document.activeElement);
+  let target;
+  if (event.key === "Home") target = buttons[0];
+  else if (event.key === "End") target = buttons.at(-1);
+  else if (event.key === "ArrowDown") target = buttons[(current + 1) % buttons.length];
+  else if (event.key === "ArrowUp") target = buttons[current > 0 ? current - 1 : buttons.length - 1];
+  if (target) {
+    event.preventDefault();
+    target.focus();
+  }
+}
+
+watch(cardContext, (context, _, onCleanup) => {
+  if (!context) return;
+  const dismissOutside = (event) => {
+    if (!cardContextMenu.value?.contains(event.target)) closeCardContext();
+  };
+  const dismiss = () => closeCardContext();
+  document.addEventListener("pointerdown", dismissOutside, true);
+  window.addEventListener("resize", dismiss);
+  window.addEventListener("blur", dismiss);
+  onCleanup(() => {
+    document.removeEventListener("pointerdown", dismissOutside, true);
+    window.removeEventListener("resize", dismiss);
+    window.removeEventListener("blur", dismiss);
+  });
+});
+
+function openCardDetails(mode, card, tab) {
+  if (mode === "clothes") {
+    ctx.clothesDetailTab = tab;
+    return ctx.handleClothesCardClick(card);
+  }
+  ctx.sceneDetailTab = tab;
+  return ctx.handleSceneCardClick(card);
+}
+
+const cardContextActions = computed(() => {
+  const card = cardContext.value?.card;
+  if (!card) return [];
+  const mode = ctx.cardBrowserMode;
+  if (mode === "character") {
+    const actions = [
+      { label: "导出便携依赖包", disabled: ctx.exportingPortablePackage, run: () => {
+        ctx.openCharacterCardDetails(card, "工具");
+        return ctx.exportSelectedCardPortablePackage();
+      } }
+    ];
+    if (/^(female|male)\/[^/]+/i.test(card.relativePath)) {
+      actions.push({ label: "移动人物卡", disabled: ctx.cardMovePrompt.busy || ctx.cardMovePrompt.folderBusy, run: () => ctx.openCardMovePrompt(card) });
+    }
+    actions.push({ label: "移入回收站", danger: true, disabled: ctx.cardSingleDeletePrompt.busy, run: () => ctx.openSelectedCardDeletePrompt(card) });
+    return actions;
+  }
+
+  const detailBusy = mode === "clothes" ? ctx.clothesLibrary.detailLoading : ctx.sceneLibrary.detailLoading;
+  const actions = [
+    { label: "查看详情", disabled: detailBusy, run: () => openCardDetails(mode, card, "详情") },
+    { label: "查看关联", disabled: detailBusy, run: () => openCardDetails(mode, card, "关联") },
+    { label: "打开所在目录", disabled: !card.absolutePath, run: () => ctx.revealCardFile(card) }
+  ];
+  if (mode === "scene") {
+    actions.push({ label: "提取场景人物卡", disabled: detailBusy, run: () => openCardDetails(mode, card, "工具") });
+  }
+  return actions;
+});
+
+function runCardContextAction(action) {
+  closeCardContext(true);
+  void action.run();
+}
 
 function cardGridForMode(mode) {
   return cardGridRefs[mode]?.value || null;
@@ -28,16 +140,9 @@ function registerActiveCardGrid() {
   if (target) ctx.registerCardLibraryScrollContainer(mode, target);
 }
 
-function handleCharacterCardGridScroll(event) {
-  ctx.captureCardLibraryScrollPosition("character", event?.currentTarget);
-}
-
-function handleClothesCardGridScroll(event) {
-  ctx.captureCardLibraryScrollPosition("clothes", event?.currentTarget);
-}
-
-function handleSceneCardGridScroll(event) {
-  ctx.captureCardLibraryScrollPosition("scene", event?.currentTarget);
+function handleCardGridScroll(mode, event) {
+  closeCardContext();
+  ctx.captureCardLibraryScrollPosition(mode, event.currentTarget);
 }
 
 onMounted(() => {
@@ -48,6 +153,8 @@ onActivated(() => {
   registerActiveCardGrid();
 });
 
+onDeactivated(() => closeCardContext());
+
 onBeforeUnmount(() => {
   ctx.unregisterCardLibraryScrollContainer("character");
   ctx.unregisterCardLibraryScrollContainer("clothes");
@@ -55,6 +162,7 @@ onBeforeUnmount(() => {
 });
 
 watch(() => ctx.cardBrowserMode, (mode, previousMode) => {
+  closeCardContext();
   if (previousMode) ctx.unregisterCardLibraryScrollContainer(previousMode);
   void nextTick(() => {
     const target = cardGridForMode(mode);
@@ -621,7 +729,7 @@ const cardModeMeta = computed(() => {
                       :disabled="ctx.selectedCount === 0 || !ctx.cardMoveAvailable || ctx.cardMovePrompt.busy"
                       :aria-label="`移动已选择的 ${ctx.selectedCount} 张人物卡`"
                       data-tooltip="移动人物卡"
-                      @click="ctx.openCardMovePrompt"
+                      @click="ctx.openCardMovePrompt()"
                     >
                       <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                         <path d="M3 7h7l2 2h9v10H3Z" />
@@ -674,7 +782,7 @@ const cardModeMeta = computed(() => {
                   </div>
                 </div>
               </div>
-              <div ref="characterCardGrid" class="card-grid" @scroll.passive="handleCharacterCardGridScroll">
+              <div ref="characterCardGrid" class="card-grid" @scroll.passive="handleCardGridScroll('character', $event)">
                 <div v-if="ctx.cardLibrary.loading && ctx.cards.length === 0" class="card-state">
                   <LoadingAnimation class="card-loading-animation" :animation-data="characterCardLoadingAnimation" />
                   <strong>正在加载人物卡</strong>
@@ -698,6 +806,7 @@ const cardModeMeta = computed(() => {
                   :favorite-theme="ctx.managerSettings.favoriteCardTheme"
                   :card-tag-tone="cardTagTone"
                   @card-click="ctx.handleCardClick"
+                  @card-contextmenu="openCardContext"
                 />
               </div>
             </section>
@@ -1189,7 +1298,7 @@ const cardModeMeta = computed(() => {
                               type="button"
                               :disabled="ctx.cardSingleDeletePrompt.busy"
                               title="将人物卡移入回收站"
-                              @click="ctx.openSelectedCardDeletePrompt"
+                              @click="ctx.openSelectedCardDeletePrompt()"
                             >
                               删除
                             </button>
@@ -1442,7 +1551,7 @@ const cardModeMeta = computed(() => {
         </button>
       </div>
 
-      <div ref="clothesCardGrid" class="card-grid clothes-card-grid" @scroll.passive="handleClothesCardGridScroll">
+      <div ref="clothesCardGrid" class="card-grid clothes-card-grid" @scroll.passive="handleCardGridScroll('clothes', $event)">
         <div v-if="ctx.clothesLibrary.loading && !ctx.clothesCards.length" class="clothes-card-state">
           <LoadingAnimation class="card-loading-animation" :animation-data="characterCardLoadingAnimation" />
           <strong>正在读取服装卡</strong>
@@ -1468,6 +1577,7 @@ const cardModeMeta = computed(() => {
           :rows="ctx.visibleClothesCards"
           :selected-id="ctx.selectedClothesDetailPath"
           @card-click="ctx.handleClothesCardClick"
+          @card-contextmenu="openCardContext"
         />
         <div v-if="ctx.clothesLibrary.indexing && ctx.visibleClothesCards.length" class="clothes-card-load-more">正在识别当前目录中的服装卡…</div>
       </div>
@@ -1684,7 +1794,7 @@ const cardModeMeta = computed(() => {
         </button>
       </div>
 
-      <div ref="sceneCardGrid" class="card-grid clothes-card-grid scene-card-grid" @scroll.passive="handleSceneCardGridScroll">
+      <div ref="sceneCardGrid" class="card-grid clothes-card-grid scene-card-grid" @scroll.passive="handleCardGridScroll('scene', $event)">
         <div v-if="ctx.sceneLibrary.loading && !ctx.sceneCards.length" class="clothes-card-state">
           <LoadingAnimation class="card-loading-animation" :animation-data="characterCardLoadingAnimation" />
           <strong>正在读取场景卡</strong>
@@ -1709,6 +1819,7 @@ const cardModeMeta = computed(() => {
           :aspect-height="180"
           aria-label="场景卡列表"
           @card-click="ctx.handleSceneCardClick"
+          @card-contextmenu="openCardContext"
         />
       </div>
     </section>
@@ -1794,7 +1905,8 @@ const cardModeMeta = computed(() => {
             <button class="clothes-open-directory" type="button" @click="ctx.openSceneDirectory(ctx.selectedSceneCard.directory)">打开所在目录</button>
           </div>
           <div v-else-if="ctx.sceneDetailTab === '工具'" class="clothes-detail-tab-panel scene-detail-tools-panel">
-            <div class="scene-detail-tool-card">
+            <div v-if="ctx.sceneLibrary.detailLoading" class="detail-inline-state">正在解析场景卡依赖...</div>
+            <div v-else class="scene-detail-tool-card">
               <div>
                 <strong>提取场景人物卡</strong>
               </div>
@@ -1981,4 +2093,30 @@ const cardModeMeta = computed(() => {
     </aside>
   </div>
 </section>
+<Teleport to="body">
+  <div
+    v-if="cardContext"
+    ref="cardContextMenu"
+    class="item-context-menu card-context-menu"
+    :style="cardContextPosition || { visibility: 'hidden' }"
+    role="menu"
+    :aria-labelledby="ctx.cardBrowserMode === 'character' ? 'card-context-title card-context-name' : 'card-context-name'"
+    @contextmenu.prevent
+    @keydown="onCardContextKeydown"
+  >
+    <div v-if="ctx.cardBrowserMode === 'character'" id="card-context-title" class="item-context-heading">人物卡快捷工具</div>
+    <div id="card-context-name" class="item-context-name" :title="cardContext.card.name">{{ cardContext.card.name }}</div>
+    <button
+      v-for="action in cardContextActions"
+      :key="action.label"
+      type="button"
+      class="item-context-action"
+      :class="{ 'danger-context-action': action.danger }"
+      :disabled="action.disabled"
+      role="menuitem"
+      tabindex="-1"
+      @click="runCardContextAction(action)"
+    >{{ $t(action.label) }}</button>
+  </div>
+</Teleport>
 </template>

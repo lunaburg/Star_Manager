@@ -12,7 +12,7 @@ const props = defineProps({
   ariaLabel: { type: String, default: "服装卡列表" }
 });
 
-const emit = defineEmits(["card-click"]);
+const emit = defineEmits(["card-click", "card-contextmenu"]);
 
 const canvas = ref(null);
 const viewport = reactive({ scrollTop: 0, height: 0, width: 0 });
@@ -153,8 +153,12 @@ watch(
         class="char-card clothes-card-tile"
         :class="{ selected: isSelected(entry.row), 'scene-card-tile': props.variant === 'scene' }"
         :aria-pressed="isSelected(entry.row)"
+        aria-haspopup="menu"
         role="listitem"
         @click="emit('card-click', entry.row)"
+        @contextmenu.prevent="emit('card-contextmenu', entry.row, $event)"
+        @keydown.context-menu.prevent="emit('card-contextmenu', entry.row, $event)"
+        @keydown.shift.f10.prevent="emit('card-contextmenu', entry.row, $event)"
       >
         <span class="portrait clothes-card-preview" :class="{ 'scene-card-preview': props.variant === 'scene' }">
           <LazyThumbnail

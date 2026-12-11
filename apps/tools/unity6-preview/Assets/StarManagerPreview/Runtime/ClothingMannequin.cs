@@ -13,6 +13,7 @@ namespace StarManager.Unity6Preview
         public const int LightingLayer = 30;
         public const int BodySkinLayer = 29;
         public const int LightingMask = (1 << LightingLayer) | (1 << BodySkinLayer);
+        private const int FemaleShoeKind = 247;
         private const string FileName = "furuta-yuka.bytes";
         private static readonly string[] SkinMapProperties = { "_BumpMap", "_BumpMap2", "_OcclusionMap", "_DetailMainTex" };
         private readonly List<Object> assets = new();
@@ -67,7 +68,8 @@ namespace StarManager.Unity6Preview
             return true;
         }
 
-        public bool Fit(GameObject garment, TextAsset additionalBoneList)
+        public bool Fit(GameObject garment, TextAsset additionalBoneList, PreviewRequest request,
+            PreviewReport report, List<Object> owned)
         {
             if (!CreateInstance(garment.transform.position)) return false;
             instance.transform.SetParent(garment.transform, true);
@@ -81,7 +83,45 @@ namespace StarManager.Unity6Preview
                 return false;
             }
 
+            if (request.clothingKind == FemaleShoeKind && request.heelPose?.enabled == true)
+            {
+                ApplyHeelPose(rig, request.heelPose);
+                // The snapshot's skin is static. Bake it against the same bones as the fitted shoes.
+                instance.SetActive(true);
+                FemalePose.Bake(instance.transform, skeleton, owned);
+                report.mannequinHeelPoseApplied = true;
+            }
             return ShowInstance();
+        }
+
+        private static void ApplyHeelPose(Dictionary<string, Transform> rig, PreviewHeelPose pose)
+        {
+            rig["cf_N_height"].localPosition = new Vector3(0, pose.rootHeight, 0);
+            PoseHeelJoint(rig["cf_J_Foot01_L"], pose.ankle);
+            PoseHeelJoint(rig["cf_J_Foot02_L"], pose.foot);
+            PoseHeelJoint(rig["cf_J_Foot01_R"], pose.ankle);
+            PoseHeelJoint(rig["cf_J_Foot02_R"], pose.foot);
+            PoseHeelJoint(rig["cf_J_Toes01_L"], pose.toes);
+            PoseHeelJoint(rig["cf_J_Toes01_R"], pose.toes);
+        }
+
+        private static void PoseHeelJoint(Transform bone, HeelJointPose joint)
+        {
+            if (joint.fixedRotation) bone.localRotation = Quaternion.identity;
+            bone.localPosition += joint.move;
+            bone.localScale = joint.scale;
+            var roll = joint.roll;
+            var min = joint.rollMin;
+            var max = joint.rollMax;
+            if (min != Vector3.zero || max != Vector3.zero)
+            {
+                roll.x = Mathf.Clamp(roll.x, min.x, max.x);
+                roll.y = Mathf.Clamp(roll.y, min.y, max.y);
+                roll.z = Mathf.Clamp(roll.z, min.z, max.z);
+            }
+            // As in HS2 Next, each roll uses the joint's own axis after the previous roll.
+            bone.localRotation *= Quaternion.AngleAxis(roll.x, Vector3.right) *
+                Quaternion.AngleAxis(roll.y, Vector3.up) * Quaternion.AngleAxis(roll.z, Vector3.forward);
         }
 
         public bool FitHair(GameObject part, int weights)

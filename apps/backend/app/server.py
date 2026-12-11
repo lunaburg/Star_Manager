@@ -44,6 +44,7 @@ from star_manager.services.card_library import (
     list_character_cards,
     list_scene_cards,
     list_character_card_tags,
+    move_character_card,
     prune_legacy_card_previews,
     replace_character_card_cover,
     rename_character_card_directory,
@@ -97,11 +98,14 @@ from star_manager.services.mod_database_queries import (
     ItemQueryCancelled,
     find_zipmod_paths_by_guid,
     hydrate_current_game_state_thumbnails,
+    resolve_zipmod_cover_path,
 )
+from star_manager.services.github_mod_catalog import list_github_mods
 from star_manager.services.remote_mod_completion import (
     inspect_card_missing_mods,
     inspect_clothes_missing_mods,
     inspect_scene_missing_mods,
+    list_betterrepack_mods,
 )
 from star_manager.services.remote_character_page import (
     REMOTE_CHARACTER_PAGE_CACHE_ROOT,
@@ -343,6 +347,24 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         if route == "/cards/database":
             self.send_json({"ok": True, "database": card_database_status()})
+            return
+
+        if route == "/remote/mods":
+            query = parse_qs(parsed_url.query)
+            game_dir = (query.get("game_dir") or [""])[0].strip()
+            refresh = (query.get("refresh") or [""])[0] == "1"
+            source = (query.get("source") or ["github"])[0]
+            if source not in {"github", "betterrepack"}:
+                self.send_json({"ok": False, "error": "Unknown cloud mod source"}, status=400)
+                return
+            try:
+                if source == "betterrepack":
+                    result = list_betterrepack_mods(game_dir)
+                else:
+                    result = list_github_mods(game_dir, refresh=refresh)
+                self.send_json(result)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.send_json({"ok": False, "error": str(error)}, status=502)
             return
 
         if route == "/remote/character-page":
@@ -598,6 +620,24 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "File not found"}, status=404)
                 return
             self.send_file(str(resolved_thumbnail), DEFAULT_THUMBNAIL_DIR)
+            return
+
+        if route.startswith("/mods/zipmods/") and route.endswith("/cover"):
+            zipmod_id = self.parse_route_int(route, "/mods/zipmods/", "/cover")
+            if zipmod_id is None:
+                self.send_json({"ok": False, "error": f"Invalid route: {route}"}, status=400)
+                return
+            try:
+                cover = resolve_zipmod_cover_path(zipmod_id)
+            except (OSError, sqlite3.Error) as error:
+                self.send_json({"ok": False, "error": str(error)}, status=500)
+                return
+            if cover is None:
+                self.send_response(204)
+                self.send_header("cache-control", "no-store")
+                self.end_headers()
+                return
+            self.send_file(str(cover), DEFAULT_THUMBNAIL_DIR, cache_control="private, no-cache")
             return
 
         if route.startswith("/mods/items/") and route.endswith("/thumbnail"):
@@ -987,6 +1027,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 
+        if route == "/library/cards/move":
+            result = move_character_card(
+                str(body.get("game_dir") or ""),
+                str(body.get("path") or ""),
+                str(body.get("target_directory") or ""),
+            )
+            self.send_json(result, status=200 if result.get("ok") else 400)
+            return
+
         if route == "/library/cards/folders/create":
             result = create_character_card_directory(
                 str(body.get("game_dir") or ""),
@@ -1289,7 +1338,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             if zipmod_id is None:
                 self.send_json({"ok": False, "error": f"Invalid route: {route}"}, status=400)
                 return
-            result = delete_zipmod(zipmod_id)
+            if "expected_install" in body:
+                expected_install = body["expected_install"]
+                if not isinstance(expected_install, dict):
+                    self.send_json({"ok": False, "error": "Invalid installed mod selection"}, status=400)
+                    return
+                result = delete_zipmod(zipmod_id, expected_install=expected_install)
+            else:
+                result = delete_zipmod(zipmod_id)
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 
@@ -1395,7 +1451,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_file(self, file_path: str, allowed_root: Path) -> None:
+    def send_file(self, file_path: str, allowed_root: Path, *, cache_control: str = "public, max-age=604800, immutable") -> None:
         try:
             resolved = Path(file_path).resolve()
             root = allowed_root.resolve()
@@ -1409,7 +1465,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_response(304)
                 self.send_header("etag", etag)
                 self.send_header("access-control-allow-origin", "*")
-                self.send_header("cache-control", "public, max-age=604800, immutable")
+                self.send_header("cache-control", cache_control)
                 self.end_headers()
                 return
 
@@ -1419,7 +1475,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(body)))
             self.send_header("access-control-allow-origin", "*")
-            self.send_header("cache-control", "public, max-age=604800, immutable")
+            self.send_header("cache-control", cache_control)
             self.send_header("etag", etag)
             self.send_header("last-modified", email.utils.formatdate(stat.st_mtime, usegmt=True))
             self.end_headers()

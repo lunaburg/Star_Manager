@@ -24,6 +24,7 @@ namespace StarManager.Unity6Preview
         public bool quitAfterCapture;
         public Hs2MaterialContext hs2;
         public int clothingKind;
+        public PreviewHeelPose heelPose;
         public int hairKind;
         public int hairWeights;
         public bool femalePose;
@@ -148,6 +149,27 @@ namespace StarManager.Unity6Preview
     }
 
     [Serializable]
+    public sealed class PreviewHeelPose
+    {
+        public bool enabled;
+        public float rootHeight;
+        public HeelJointPose ankle;
+        public HeelJointPose foot;
+        public HeelJointPose toes;
+    }
+
+    [Serializable]
+    public struct HeelJointPose
+    {
+        public bool fixedRotation;
+        public Vector3 move;
+        public Vector3 scale;
+        public Vector3 roll;
+        public Vector3 rollMin;
+        public Vector3 rollMax;
+    }
+
+    [Serializable]
     public sealed class Hs2MaterialContext
     {
         public string clothesCompositorPath = "";
@@ -237,6 +259,7 @@ namespace StarManager.Unity6Preview
         public int clothingKind;
         public int hairKind;
         public int mannequinSkinWeights;
+        public bool mannequinHeelPoseApplied;
         public string[] mannequinSkinShaders = Array.Empty<string>();
         public bool mannequinAvailable;
         public bool mannequinVisible;

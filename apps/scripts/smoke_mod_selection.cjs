@@ -43,6 +43,10 @@ app.whenReady().then(async () => {
     await run(`
       window.state = Vue.reactive({ modRows:Array.from({length:30},(_,id)=>({
         id:id+1,name:'Cyberware Cheeks '+id,author:'K1T0-K1TN',version:'1.0',itemCount:9,status:'正常',
+        coverUrl:[
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jOCsAAAAASUVORK5CYII=',
+          'data:image/png;base64,invalid',
+        ][id],
         guid:'com.k1t0k1tn.2.cyberware1.cheeks.'+'long-guid.'.repeat(100+id)
       })),selectedMod:null,selectedModIds:new Set(),modBulkMode:false,
         badgeClass:()=> 'ok',handleModRowClick:row=>{state.selectedMod=row;},
@@ -57,6 +61,23 @@ app.whenReady().then(async () => {
       Object.assign(state,{handleModRowClick,toggleModSelection,toggleAllVisibleMods});
       Vue.createApp({template:${JSON.stringify(template)},setup:()=>({ctx:state})}).mount('#app');void 0;
     `);
+    const covers = await run(`(async () => {
+      const slots = [...document.querySelectorAll('.mod-list-cover')].slice(0, 3);
+      const [loaded, failed] = slots.map(slot => slot.querySelector('img'));
+      await loaded.decode();
+      await failed.decode().catch(() => {});
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        loaded: loaded.naturalWidth > 0 && !loaded.hidden,
+        lazy: loaded.loading === 'lazy',
+        failedHidden: failed.hidden && getComputedStyle(failed).display === 'none',
+        empty: !slots[2].querySelector('img'),
+        dimensions: slots.map(slot => [slot.offsetWidth, slot.offsetHeight]),
+      };
+    })()`);
+    assert.deepEqual(covers, {
+      loaded: true, lazy: true, failedHidden: true, empty: true, dimensions: [[28, 28], [28, 28], [28, 28]],
+    });
     await run("document.querySelectorAll('tbody tr')[1].click();Vue.nextTick()");
     for (const width of [480, 744, 980]) {
       for (const bulk of [false, true]) {
@@ -67,11 +88,16 @@ app.whenReady().then(async () => {
             body.scrollLeft=(body.scrollWidth-body.clientWidth)*${fraction};
             const table=body.querySelector('table'), row=body.querySelector('tr.selected-row');
             const b=body.getBoundingClientRect(),r=row.getBoundingClientRect();
+            const cover=row.querySelector('.mod-cover-column');
+            const status=row.querySelector('.mod-status-column');
+            const coverHeader=document.querySelector('.mod-table-header .mod-cover-column');
             return {width:${width},bulk:${bulk},fraction:${fraction},scrollLeft:body.scrollLeft,
               scrollWidth:body.scrollWidth,clientWidth:body.clientWidth,tableWidth:table.getBoundingClientRect().width,
               left:r.left,right:r.right,viewportLeft:b.left,viewportRight:b.left+body.clientWidth,height:r.height,
               selected:body.querySelectorAll('tr.selected-row').length,
               bulkRows:body.querySelectorAll('tr.bulk-selected-row').length,
+              coverBeforeStatus:cover.nextElementSibling===status && coverHeader.nextElementSibling.classList.contains('mod-status-column'),
+              coverColumnAligned:cover.cellIndex===coverHeader.cellIndex && cover.offsetWidth===coverHeader.offsetWidth,
               titles:[...body.querySelectorAll('.mod-guid-column > span')].every(n=>n.title===n.textContent),
               painted:getComputedStyle(row).backgroundColor!=='rgba(0, 0, 0, 0)'};
           })()`);
@@ -82,6 +108,7 @@ app.whenReady().then(async () => {
           assert.equal(result.selected, 1);
           assert.equal(result.bulkRows, bulk ? 2 : 0);
           assert.equal(result.height, 42);
+          assert.ok(result.coverBeforeStatus && result.coverColumnAligned);
           assert.ok(result.titles && result.painted);
           checks.push(result);
         }

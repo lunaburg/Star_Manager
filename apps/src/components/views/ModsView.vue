@@ -762,6 +762,7 @@ function modStatusTone(status) {
                         <span>全选</span>
                       </label>
                     </th>
+                    <th class="mod-cover-column" scope="col" aria-label="封面"></th>
                     <th class="mod-status-column">状态</th>
                     <th class="mod-name-column">名称</th>
                     <th class="mod-author-column">作者</th>
@@ -790,6 +791,22 @@ function modStatusTone(status) {
                         :aria-label="`选择 ${row.name}`"
                         @click.stop="ctx.toggleModSelection(row, $event)"
                       >
+                    </td>
+                    <td class="mod-cover-column">
+                      <span class="mod-list-cover" aria-hidden="true">
+                        <img
+                          v-if="row.coverUrl"
+                          :key="row.coverUrl"
+                          :src="row.coverUrl"
+                          width="28"
+                          height="28"
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          draggable="false"
+                          @error="$event.currentTarget.hidden = true"
+                        >
+                      </span>
                     </td>
                     <td class="mod-status-column"><span class="badge" :class="ctx.badgeClass(row.status)">{{ row.status }}</span></td>
                     <td class="mod-name-column">

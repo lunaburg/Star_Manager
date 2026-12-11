@@ -108,6 +108,7 @@ Unity 6 应用内预览在 `<runtime>/model_previews/unity/<随机会话>/` 保�
 - 物品资源解析成功后会复用已有输出文件；缺失、异常或相关 zipmod 重建时按数据库状态重试。
 - 删除 PNG 是可重建操作，但 SQLite 可能暂时仍指向旧路径；删除后应执行相关模组/物品重建或重新提取缩略图。
 - 当前没有面向用户的全局“清空缩略图缓存”按钮，也没有通用的孤儿文件回收任务。
+- 云端模组封面在列表滚动时按需读取同一份物品缩略图缓存。封面请求按本地模组 ID 选用第一张可用图片，HTTP 响应按文件 ETag 重新验证。
 - 可选 HS2 插件 `StarManager.ThumbnailCache` 0.3.2 后台只读现有 SQLite 和这里的 PNG/JPEG，不生成第二份磁盘索引或图片。原版图片使用 `thumbnails/builtin/`。WIC 后台检查编码、解码并默认缩至最长边256px，传回底部起行 RGBA32；主线程每帧最多上传一张，已准备结果按当前可见绑定优先。源图最多32 MiB/32768单边/64M像素，输出64..512px可配置。游戏内默认128 MiB软纹理预算，仅在超预算或4096条目时按LRU淘汰，活动图片固定驻留；256条待处理需求合并在途请求，并发队列与主线程缓冲合计最多4张已解码RGBA（默认1 MiB、512px时4 MiB），另有原生结果和工作中源图的瞬时CPU内存。原生回退新增单条bundle字节复用（默认32 MiB，可0..128 MiB），路径/成员/大小/时间失效，返回独立副本供CAB改写，CPU内存独立于纹理预算；失败key最多2048条、默认冷却30秒，过期可见条目自动重试。每60秒重查数据库及图片大小/时间戳；F8手动刷新并清除失败冷却与bundle复用，只释放插件拥有的Unity对象。整段Update、绑定、实际缓存重复解码与回退阶段统计及2ms非硬上限边界见[插件README](../tools/star-manager-thumbnail-cache/README.md)和[实机验证记录](game-item-probe.md)。
 
 实现：[`mod_database_assets.py`](../backend/star_manager/services/mod_database_assets.py)、[`mod_database_queries.py`](../backend/star_manager/services/mod_database_queries.py)。
@@ -296,6 +297,7 @@ Electron 还可能在默认 user data 目录维护 `Cache`、`Code Cache`、`GPU
 | `model_preview.py` 的 transform matrix cache | 复用同一 Unity3D 预览转换中的世界矩阵 | 一次模型预览转换 |
 | `model_preview.py` 的 texture cache | 复用同一模型预览转换中已导出的纹理 PNG | 一次模型预览转换 |
 | `unity_preview.py` 的 ChaListData 材质行缓存 | 按原版列表路径、修改时间、大小和类别复用服装及 Kind 348 花纹行 | 后端进程内最多 64 项 |
+| `github_mod_catalog.py` 的云端模组目录 | 复用通过校验的资源仓库 `catalog.json`；安装状态每次从当前游戏目录与本地索引计算 | 五分钟，页面手动刷新可立即更新；重启后重新获取 |
 
 这些对象不能通过删除文件清理；重启相关进程即可释放。
 

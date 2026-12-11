@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
+import hashlib
 import re
 import sqlite3
-from threading import Lock, RLock
+from tempfile import NamedTemporaryFile
+from threading import BoundedSemaphore, Lock, RLock
 from time import monotonic
 import urllib.error
 import urllib.parse
@@ -27,6 +29,11 @@ from star_manager.services.card_library import (
     validate_scene_root,
 )
 from star_manager.core.scene_card import inspect_scene_card_file
+from star_manager.services.github_mod_catalog import (
+    GITHUB_RELEASE_SOURCE,
+    is_github_asset_redirect,
+    load_catalog,
+)
 from star_manager.services.mod_database import index_single_zipmod
 from star_manager.services.mod_database_core import (
     DEFAULT_DB_PATH,
@@ -36,7 +43,10 @@ from star_manager.services.mod_database_core import (
 from star_manager.services.mod_database_assets import read_manifest
 from star_manager.services.remote_mod_index import (
     DEFAULT_REMOTE_INDEX_PATH,
+    InstalledMod,
     _remote_index_connection,
+    cloud_installation_status,
+    installed_mod_versions,
     normalize_guid,
 )
 
@@ -47,10 +57,46 @@ MAX_SELECTED_CANDIDATES = 100
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 MAX_PARALLEL_DOWNLOADS = 3
 USER_AGENT = "Star-Manager-card-mod-completion/1.0"
+_DOWNLOAD_TARGET_LOCK = Lock()
+_DOWNLOAD_SLOTS = BoundedSemaphore(MAX_PARALLEL_DOWNLOADS)
+_REMOTE_INDEX_WRITE_LOCK = Lock()
+_REMOTE_INSTALL_LOCK = Lock()
+_REMOTE_INSTALLS_IN_PROGRESS: set[tuple[Path, str]] = set()
 
 
 class RemoteDownloadCancelled(RuntimeError):
     """Raised when the user cancels a remote mod download task."""
+
+
+@contextmanager
+def _acquire_with_control(lock, control_callback):
+    while not lock.acquire(timeout=0.1):
+        if control_callback:
+            control_callback()
+    try:
+        if control_callback:
+            control_callback()
+        yield
+    finally:
+        lock.release()
+
+
+def remote_mod_index_write(control_callback=None):
+    return _acquire_with_control(_REMOTE_INDEX_WRITE_LOCK, control_callback)
+
+
+@contextmanager
+def _reserve_remote_mods(game_root: Path, candidates: list[dict]):
+    keys = {(game_root, row["guid_norm"]) for row in candidates}
+    with _REMOTE_INSTALL_LOCK:
+        occupied = keys & _REMOTE_INSTALLS_IN_PROGRESS
+        reserved = keys - occupied
+        _REMOTE_INSTALLS_IN_PROGRESS.update(reserved)
+    try:
+        yield {guid for _, guid in occupied}
+    finally:
+        with _REMOTE_INSTALL_LOCK:
+            _REMOTE_INSTALLS_IN_PROGRESS.difference_update(reserved)
 
 
 def _candidate_payload(row: sqlite3.Row) -> dict:
@@ -68,6 +114,22 @@ def _candidate_payload(row: sqlite3.Row) -> dict:
         "download_url": str(row["download_url"] or ""),
         "source_url": str(row["source_url"] or ""),
     }
+
+
+def list_betterrepack_mods(game_dir: str, db_path: Path = DEFAULT_DB_PATH) -> dict:
+    with closing(_remote_index_connection(DEFAULT_REMOTE_INDEX_PATH)) as connection:
+        rows = connection.execute(
+            """
+            SELECT id AS remote_id, guid, version, author, file_size,
+                   COALESCE(NULLIF(name, ''), file_name) AS name
+            FROM remote_zipmods
+            WHERE source_url = ? AND present = 1 AND manifest_status = 'ok' AND guid_norm != ''
+            ORDER BY name COLLATE NOCASE, guid_norm, version COLLATE NOCASE DESC, id
+            """,
+            (REMOTE_INDEX_SOURCE,),
+        ).fetchall()
+    records = [{**dict(row), "item_count": None} for row in rows]
+    return {"ok": True, "entries": cloud_installation_status(records, game_dir, db_path)}
 
 
 def _dependency_usage(dependency: dict) -> dict:
@@ -359,8 +421,9 @@ def _allowed_remote_url(url: str, source_url: str) -> bool:
 def _open_remote(url: str, source_url: str, timeout: float = 60.0):
     opener = urllib.request.build_opener(_NoRedirectHandler())
     current = url
-    for _ in range(4):
-        if not _allowed_remote_url(current, source_url):
+    for hop in range(4):
+        github_redirect = hop > 0 and source_url == GITHUB_RELEASE_SOURCE and is_github_asset_redirect(current)
+        if not github_redirect and not _allowed_remote_url(current, source_url):
             raise ValueError("Remote download URL is outside the indexed source.")
         request = urllib.request.Request(
             current,
@@ -427,11 +490,23 @@ def _resolve_candidates(
     return candidates
 
 
-def _existing_guid(path: Path) -> str:
-    try:
-        return normalize_guid(read_manifest(path).guid)
-    except (OSError, zipfile.BadZipFile):
-        return ""
+def _existing_installation(candidate: dict, game_dir: Path, db_path: Path) -> InstalledMod | None:
+    guid = candidate["guid_norm"]
+    installed = installed_mod_versions(str(game_dir), {guid}, db_path)
+    for _, version in installed:
+        if version != candidate["version"]:
+            raise ValueError(f"GUID {candidate['guid']} 已安装其他版本（{version or '—'}）。")
+    return installed.get((guid, candidate["version"]))
+
+
+def _already_indexed(candidate: dict, local: InstalledMod) -> dict:
+    return {
+        **candidate,
+        "status": "already_indexed",
+        "target_path": str(local.path),
+        "local_zipmod_id": local.id,
+        "downloaded_size": 0,
+    }
 
 
 def _download_candidate(
@@ -440,58 +515,73 @@ def _download_candidate(
     progress_callback: Callable[[int, int], None] | None = None,
     control_callback: Callable[[], None] | None = None,
     target_lock=None,
+    check_installation: Callable[[], InstalledMod | None] | None = None,
 ) -> dict:
     mods_root = (game_dir / "mods").resolve()
     install_root = (mods_root / DEFAULT_REMOTE_INSTALL_DIRNAME).resolve()
     relative = _safe_relative_path(candidate["relative_path"], candidate["file_name"])
     target = (install_root / relative).resolve()
-    if install_root not in target.parents:
+    if mods_root not in install_root.parents or install_root not in target.parents:
         raise ValueError("Remote target path escaped the game mods directory.")
 
-    def choose_available_target() -> dict | None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and _existing_guid(target) == candidate["guid_norm"]:
-            return {
-                **candidate,
-                "status": "already_exists",
-                "target_path": str(target),
-                "downloaded_size": target.stat().st_size,
-            }
-        return None
+    expected_digest = candidate.get("sha256")
+    expected_size = candidate.get("file_size") if expected_digest else None
+
+    def find_target() -> tuple[Path, bool]:
+        for index in range(1000):
+            path = target if index == 0 else target.with_name(f"{target.stem} ({index}){target.suffix}")
+            if not path.exists():
+                return path, False
+            if not path.is_file() or path.is_symlink():
+                continue
+            if expected_digest:
+                if path.stat().st_size == expected_size:
+                    with path.open("rb") as existing:
+                        if hashlib.file_digest(existing, "sha256").hexdigest() == expected_digest:
+                            return path, True
+            else:
+                manifest = read_manifest(path)
+                if manifest.scan_status == "ok" and normalize_guid(manifest.guid) == candidate["guid_norm"]:
+                    if manifest.version != candidate["version"]:
+                        raise ValueError(f"GUID {manifest.guid} 已安装其他版本（{manifest.version or '—'}）。")
+                    return path, True
+        raise FileExistsError(f"Could not find a free target name for {target.name}")
+
+    def already_exists(path: Path) -> dict:
+        return {**candidate, "status": "already_exists", "target_path": str(path), "downloaded_size": path.stat().st_size}
 
     with (target_lock if target_lock is not None else nullcontext()):
-        existing = choose_available_target()
-        if existing is not None:
-            return existing
-        if target.exists():
-            stem = target.stem
-            suffix = target.suffix or ".zipmod"
-            for index in range(1, 1000):
-                alternative = target.with_name(f"{stem} ({index}){suffix}")
-                if not alternative.exists():
-                    target = alternative
-                    break
-            else:
-                raise FileExistsError(f"Could not find a free target name for {target.name}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        destination, exists = find_target()
+        if exists:
+            return already_exists(destination)
 
-    temporary = target.with_name(f".{target.name}.{candidate['guid_norm'][:12]}.part")
-    temporary.unlink(missing_ok=True)
+    temporary = None
     downloaded = 0
     response = None
+    digest = hashlib.sha256() if expected_digest else None
     try:
         if control_callback:
             control_callback()
         response = _open_remote(candidate["download_url"], candidate["source_url"])
-        expected = int(response.headers.get("Content-Length") or 0)
-        with temporary.open("wb") as output:
+        content_length = int(response.headers.get("Content-Length") or 0)
+        expected = expected_size or content_length
+        if expected_size and content_length and content_length != expected_size:
+            raise RuntimeError("Download size does not match the cloud mod catalog.")
+        with NamedTemporaryFile(dir=target.parent, prefix=".zipmod-", suffix=".part", delete=False) as output:
+            temporary = Path(output.name)
             while True:
                 if control_callback:
                     control_callback()
                 chunk = response.read(DOWNLOAD_CHUNK_SIZE)
                 if not chunk:
                     break
-                output.write(chunk)
                 downloaded += len(chunk)
+                if expected_size and downloaded > expected_size:
+                    raise RuntimeError("Download size exceeds the cloud mod catalog entry.")
+                output.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
                 if progress_callback:
                     progress_callback(downloaded, expected)
         response.close()
@@ -500,6 +590,8 @@ def _download_candidate(
             control_callback()
         if expected and downloaded != expected:
             raise RuntimeError(f"Downloaded size mismatch: expected {expected}, got {downloaded}")
+        if digest is not None and digest.hexdigest() != expected_digest:
+            raise RuntimeError("Downloaded ZIPMOD SHA-256 does not match the cloud mod catalog.")
         with zipfile.ZipFile(temporary, "r") as archive:
             bad_member = archive.testzip()
             if bad_member:
@@ -507,30 +599,29 @@ def _download_candidate(
         manifest = read_manifest(temporary)
         if manifest.scan_status != "ok" or normalize_guid(manifest.guid) != candidate["guid_norm"]:
             raise RuntimeError("Downloaded ZIPMOD manifest GUID does not match the selected candidate.")
+        if manifest.version != candidate["version"]:
+            raise RuntimeError("Downloaded ZIPMOD manifest version does not match the selected candidate.")
         with (target_lock if target_lock is not None else nullcontext()):
-            if target.exists():
-                stem = target.stem
-                suffix = target.suffix or ".zipmod"
-                for index in range(1, 1000):
-                    alternative = target.with_name(f"{stem} ({index}){suffix}")
-                    if not alternative.exists():
-                        target = alternative
-                        break
-                else:
-                    raise FileExistsError(f"Could not find a free target name for {target.name}")
-            temporary.replace(target)
+            if check_installation is not None:
+                local = check_installation()
+                if local is not None:
+                    return _already_indexed(candidate, local)
+            destination, exists = find_target()
+            if exists:
+                return already_exists(destination)
+            temporary.replace(destination)
         return {
             **candidate,
             "status": "downloaded",
-            "target_path": str(target),
+            "target_path": str(destination),
             "downloaded_size": downloaded,
             "manifest_verified": True,
         }
-    except Exception:
+    finally:
         if response is not None:
             response.close()
-        temporary.unlink(missing_ok=True)
-        raise
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def download_card_missing_mods(
@@ -552,11 +643,66 @@ def download_card_missing_mods(
     finally:
         connection.close()
 
+    return _download_and_index_mods(game_root, candidates, progress_callback, control_callback, db_path, thumbnail_dir)
+
+
+def download_cloud_mod(
+    game_dir: str,
+    download_url: str,
+    sha256: str,
+    progress_callback: Callable | None = None,
+    control_callback: Callable | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+    thumbnail_dir: Path = DEFAULT_THUMBNAIL_DIR,
+) -> dict:
+    game_root = Path(game_dir).expanduser().resolve()
+    if not is_hs2_game_dir(game_root):
+        raise ValueError("Please select a valid HS2 game directory.")
+    entry = next((
+        row for row in load_catalog()
+        if row["download_url"] == download_url and row["sha256"] == sha256
+    ), None)
+    if entry is None:
+        raise ValueError("The selected cloud mod changed. Refresh the catalog and try again.")
+    filename = urllib.parse.unquote(urllib.parse.urlsplit(entry["download_url"]).path.rsplit("/", 1)[-1])
+    candidate = {
+        **entry,
+        "remote_id": 1,
+        "guid_norm": normalize_guid(entry["guid"]),
+        "source_url": GITHUB_RELEASE_SOURCE,
+        "relative_path": f"StarManager/{entry['release_tag']}/{filename}",
+        "file_name": filename,
+    }
+    return _download_and_index_mods(game_root, [candidate], progress_callback, control_callback, db_path, thumbnail_dir)
+
+
+def _download_and_index_mods(
+    game_root: Path,
+    candidates: list[dict],
+    progress_callback: Callable | None,
+    control_callback: Callable | None,
+    db_path: Path,
+    thumbnail_dir: Path,
+) -> dict:
+    with _reserve_remote_mods(game_root, candidates) as occupied_guids:
+        return _run_remote_install_batch(
+            game_root, candidates, progress_callback, control_callback, db_path, thumbnail_dir, occupied_guids,
+        )
+
+
+def _run_remote_install_batch(
+    game_root: Path,
+    candidates: list[dict],
+    progress_callback: Callable | None,
+    control_callback: Callable | None,
+    db_path: Path,
+    thumbnail_dir: Path,
+    occupied_guids: set[str],
+) -> dict:
     completed_by_id: dict[int, dict] = {}
     failures_by_id: dict[int, dict] = {}
     total = max(len(candidates), 1)
     progress_lock = RLock()
-    target_lock = Lock()
     candidate_state = {
         int(candidate["remote_id"]): {
             "phase": "download",
@@ -650,13 +796,24 @@ def download_card_missing_mods(
             )
 
     def download_one(candidate: dict) -> dict:
-        return _download_candidate(
-            candidate,
-            game_root,
-            lambda done, expected: report_download(candidate, done, expected),
-            control_callback,
-            target_lock,
-        )
+        if candidate["guid_norm"] in occupied_guids:
+            raise ValueError("An installation for the same mod GUID is already in progress.")
+
+        def check_installation():
+            return _existing_installation(candidate, game_root, db_path)
+
+        with _acquire_with_control(_DOWNLOAD_SLOTS, control_callback):
+            local = check_installation()
+            if local is not None:
+                return _already_indexed(candidate, local)
+            return _download_candidate(
+                candidate,
+                game_root,
+                lambda done, expected: report_download(candidate, done, expected),
+                control_callback,
+                _DOWNLOAD_TARGET_LOCK,
+                check_installation,
+            )
 
     emit_progress(
         0,
@@ -754,13 +911,18 @@ def download_card_missing_mods(
             )
 
         try:
-            result["index"] = index_single_zipmod(
-                game_root,
-                db_path,
-                thumbnail_dir,
-                target,
-                report_index,
-            )
+            with remote_mod_index_write(control_callback):
+                local = _existing_installation(candidate, game_root, db_path)
+                if local is not None:
+                    result = _already_indexed(candidate, local)
+                else:
+                    result["index"] = index_single_zipmod(
+                        game_root,
+                        db_path,
+                        thumbnail_dir,
+                        target,
+                        report_index,
+                    )
             state["install_progress"] = 100.0
             state["phase"] = "completed"
             installed_count += 1

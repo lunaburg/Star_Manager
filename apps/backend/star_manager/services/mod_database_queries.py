@@ -4,6 +4,7 @@ import re
 import shutil
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
@@ -148,6 +149,32 @@ def thumbnail_url_for_cache_path(cache_path: str, thumbnail_dir: Path = DEFAULT_
     if not resolved:
         return ""
     return f"/mods/thumbnails?path={quote(str(resolved))}"
+
+
+def resolve_zipmod_cover_path(
+    zipmod_id: int,
+    db_path: Path = DEFAULT_DB_PATH,
+    thumbnail_dir: Path = DEFAULT_THUMBNAIL_DIR,
+) -> Path | None:
+    """Select the first available thumbnail already indexed for this ZIPMOD."""
+    if not db_path.is_file():
+        return None
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        rows = conn.execute(
+            """
+            SELECT thumbnail_cache_path
+            FROM mod_items
+            WHERE zipmod_id = ? AND parse_status = 'ok'
+              AND thumbnail_status IN ('ready', 'ok') AND thumbnail_cache_path != ''
+            ORDER BY id
+            """,
+            (zipmod_id,),
+        )
+        for (path,) in rows:
+            cover = resolve_thumbnail_cache_path(path, thumbnail_dir)
+            if cover is not None:
+                return cover
+    return None
 
 
 def thumbnail_recovery_url_for_item(

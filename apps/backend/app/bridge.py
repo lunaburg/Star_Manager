@@ -58,7 +58,12 @@ from star_manager.services.mod_database_assets import (
     read_manifest,
     unity3d_reference_paths,
 )
-from star_manager.services.remote_mod_completion import RemoteDownloadCancelled, download_card_missing_mods
+from star_manager.services.remote_mod_completion import (
+    RemoteDownloadCancelled,
+    download_card_missing_mods,
+    download_cloud_mod,
+    remote_mod_index_write,
+)
 from star_manager.services.mod_database_core import (
     DATABASE_BUILDER_VERSION, init_db, read_auxiliary_mod_dirs, set_database_metadata,
 )
@@ -122,6 +127,9 @@ class TaskState:
         }
 
 
+REMOTE_MOD_TASK_TYPES = {"download_card_missing_mods", "download_cloud_mod"}
+
+
 class TaskStore:
     def __init__(self) -> None:
         self._tasks: dict[str, TaskState] = {}
@@ -152,7 +160,7 @@ class TaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 return None
-            if task.task_type != "download_card_missing_mods":
+            if task.task_type not in REMOTE_MOD_TASK_TYPES:
                 raise ValueError("Only remote mod download tasks can be controlled.")
             if task.status in {"completed", "failed", "cancelled"}:
                 raise ValueError("This download task has already finished.")
@@ -187,7 +195,7 @@ SUPPORTED_TASK_TYPES = {
     "build_card_database",
     "build_mod_database",
     "index_single_zipmod",
-    "download_card_missing_mods",
+    *REMOTE_MOD_TASK_TYPES,
     "import_external_zipmods",
     "export_character_dependency_package",
     "export_scene_character_cards",
@@ -245,6 +253,7 @@ SUPPORTED_API_ROUTES = {
     "/cards/database",
     "/remote/character-page",
     "/remote/character-page/image",
+    "/remote/mods",
     "/plugins",
     "/plugins/status",
     "/plugins/toggle",
@@ -260,6 +269,7 @@ SUPPORTED_API_ROUTES = {
     "/mods/items",
     "/mods/items/filters",
     "/mods/zipmods/authors",
+    "/mods/zipmods/<id>/cover",
     "/mods/thumbnails",
     "/mods/models/<file.glb>",
     "/mods/zipmods/<id>/diagnostics",
@@ -1470,14 +1480,24 @@ def run_task(task: TaskState, payload: dict) -> None:
                 "card_stats": card_stats,
             }
             reporter.message(f"Single zipmod indexed: {zipmod_path}")
-        elif task.task_type == "download_card_missing_mods":
-            remote_ids = payload.get("remote_ids") or []
+        elif task.task_type in REMOTE_MOD_TASK_TYPES:
+            is_cloud_download = task.task_type == "download_cloud_mod"
+            if is_cloud_download:
+                reporter.title("Download cloud mod")
+            else:
+                reporter.title("Download missing card mods")
+                reporter.message(f"Preparing {len(payload.get('remote_ids') or [])} selected remote mod(s)")
+            if is_cloud_download and payload.get("remote_id") is None:
+                download = download_cloud_mod
+                selection = (str(payload.get("download_url") or ""), str(payload.get("sha256") or ""))
+            else:
+                download = download_card_missing_mods
+                remote_ids = [payload["remote_id"]] if is_cloud_download else (payload.get("remote_ids") or [])
+                selection = (remote_ids,)
             game_dir = str(payload.get("game_dir") or "")
             db_path = Path(str(payload.get("db_path") or DEFAULT_DB_PATH))
             thumbnail_dir = Path(str(payload.get("thumbnail_dir") or DEFAULT_THUMBNAIL_DIR))
             preview_dir = Path(str(payload.get("preview_dir") or DEFAULT_CARD_PREVIEW_DIR))
-            reporter.title("Download missing card mods")
-            reporter.message(f"Preparing {len(remote_ids)} selected remote mod(s)")
             task.phase = "preparing"
             task.phase_progress = 0
             task.phase_message = "准备下载"
@@ -1498,9 +1518,9 @@ def run_task(task: TaskState, payload: dict) -> None:
                 task.file_progress = details.get("file_progress") or {}
                 task.updated_at = time()
 
-            task.data = download_card_missing_mods(
+            task.data = download(
                 game_dir,
-                remote_ids,
+                *selection,
                 progress_callback=report_remote_download,
                 control_callback=lambda: wait_for_task_resume(task),
                 db_path=db_path,
@@ -1512,18 +1532,23 @@ def run_task(task: TaskState, payload: dict) -> None:
             task.phase_message = "正在刷新人物卡依赖" if task.data.get("affected_mod_guids") else "模组已安装"
             task.progress = 99 if task.data.get("affected_mod_guids") else 100
             task.updated_at = time()
-            card_stats = rebuild_affected_character_cards(
-                game_dir,
-                db_path,
-                preview_dir,
-                task.data.get("affected_mod_guids"),
-                reporter,
-                worker_count=payload.get("worker_count"),
-            )
+            card_stats = None
+            if not is_cloud_download or get_card_root(game_dir).is_dir():
+                with remote_mod_index_write(lambda: wait_for_task_resume(task)):
+                    card_stats = rebuild_affected_character_cards(
+                        game_dir,
+                        db_path,
+                        preview_dir,
+                        task.data.get("affected_mod_guids"),
+                        reporter,
+                        worker_count=payload.get("worker_count"),
+                    )
             if card_stats is not None:
                 task.data["card_stats"] = card_stats
             if not task.data.get("ok"):
-                raise ValueError(str(task.data.get("message") or "Remote mod download failed"))
+                failures = task.data.get("failures") or []
+                detail = failures[0].get("error") if is_cloud_download and failures else None
+                raise ValueError(str(detail or task.data.get("message") or "Remote mod download failed"))
             task.phase_progress = 100
             task.progress = 100
             task.phase_message = "模组安装完成"
@@ -2152,7 +2177,7 @@ def run_task(task: TaskState, payload: dict) -> None:
             raise ValueError(f"Unknown task type: {task.task_type}")
 
         task.progress = 100
-        if task.task_type == "download_card_missing_mods":
+        if task.task_type in REMOTE_MOD_TASK_TYPES:
             task.phase = "completed"
             task.phase_progress = 100
             task.download_speed_bps = 0
@@ -2160,7 +2185,7 @@ def run_task(task: TaskState, payload: dict) -> None:
         task.finished_at = time()
     except RemoteDownloadCancelled as error:
         task.error = "下载已取消"
-        if task.task_type == "download_card_missing_mods":
+        if task.task_type in REMOTE_MOD_TASK_TYPES:
             task.phase = "cancelled"
             task.phase_message = str(error)
             task.download_speed_bps = 0
@@ -2169,7 +2194,7 @@ def run_task(task: TaskState, payload: dict) -> None:
         task.messages.append("Download cancelled")
     except Exception as error:
         task.error = str(error)
-        if task.task_type == "download_card_missing_mods":
+        if task.task_type in REMOTE_MOD_TASK_TYPES:
             task.phase = "failed"
             task.phase_message = str(error)
             task.download_speed_bps = 0

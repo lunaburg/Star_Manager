@@ -1639,7 +1639,7 @@ def run_task(task: TaskState, payload: dict) -> None:
             result = export_zipmods(
                 zipmod_ids,
                 target_dir,
-                "copy",
+                "move",
                 "by_author",
                 progress_callback=report_organize_progress,
             )

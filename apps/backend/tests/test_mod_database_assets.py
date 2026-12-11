@@ -575,6 +575,51 @@ class CsvEncodingTests(unittest.TestCase):
         self.assertEqual((item.studio_group_id, item.studio_group_name), ("2828", "KKY Mods"))
         self.assertEqual((item.studio_category_id, item.studio_category_name), ("15", "Skyboxes"))
 
+    def test_reads_studio_item_rows_by_fixed_column_positions(self):
+        with TemporaryDirectory() as temp_dir:
+            zipmod_path = Path(temp_dir) / "positional-studio-item.zipmod"
+            with zipfile.ZipFile(zipmod_path, "w") as zf:
+                zf.writestr(
+                    "abdata/studio/info/v/ItemList_89_6270_99.csv",
+                    (
+                        "ID编号,群组,群组层级,显示名称,显示,路径,ID名称,子の接続先\n"
+                        "88,6270,99,vvvGae_Poorlg,studio00,"
+                        "studio/Gae_Poorlg.unity3d,Gae_Poorlg,\n"
+                        "89,6270,99,vvvHiganbana,studio00,"
+                        "studio/Higanbana.unity3d,Higanbana,\n"
+                    ).encode("utf-8-sig"),
+                )
+            with zipfile.ZipFile(zipmod_path) as source:
+                items = list(iter_open_zip_csv_items(source))
+
+        self.assertEqual([item.item_id for item in items], ["88", "89"])
+        self.assertEqual([item.name for item in items], ["vvvGae_Poorlg", "vvvHiganbana"])
+        self.assertEqual(items[0].main_manifest, "studio00")
+        self.assertEqual(items[0].main_ab, "studio/Gae_Poorlg.unity3d")
+        self.assertEqual(items[0].main_data, "Gae_Poorlg")
+        self.assertEqual((items[1].studio_group_id, items[1].studio_category_id), ("6270", "99"))
+
+    def test_reads_studio_item_rows_with_unknown_header_labels(self):
+        with TemporaryDirectory() as temp_dir:
+            zipmod_path = Path(temp_dir) / "unknown-header-studio-item.zipmod"
+            with zipfile.ZipFile(zipmod_path, "w") as zf:
+                zf.writestr(
+                    "abdata/studio/info/author/ItemList_00_11_42.csv",
+                    (
+                        "column0,column1,column2,column3,column4,column5,column6,column7\n"
+                        "694001,11,42,Collider,abdata,"
+                        "studio/author/collider.unity3d,Collider,\n"
+                    ),
+                )
+            with zipfile.ZipFile(zipmod_path) as source:
+                items = list(iter_open_zip_csv_items(source))
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].item_id, "694001")
+        self.assertEqual(items[0].name, "Collider")
+        self.assertEqual(items[0].main_ab, "studio/author/collider.unity3d")
+        self.assertEqual(items[0].main_data, "Collider")
+
     def test_studio_item_rejects_malformed_png_without_thumbnail_diagnostic(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -603,6 +603,33 @@ const seenTaskMessages = ref(new Set());
 const recentTasks = ref([]);
 let nextTaskSubmissionOrder = 0;
 const selectedTask = ref(null);
+
+const MOD_BULK_TASK_TYPES = Object.freeze({
+  author: { taskType: "bulk_update_zipmod_authors", label: "批量修改作者" },
+  unity3d: { taskType: "bulk_repair_zipmods_unity3d", label: "批量剪切补入 unity3d" },
+  organize: { taskType: "bulk_organize_zipmods", label: "按作者移动已选模组" },
+  export: { taskType: "bulk_export_zipmods", label: "导出已选模组" },
+  repack: { taskType: "bulk_repack_zipmods_unity3d_lzma", label: "批量重压缩 Unity3D" },
+  duplicates: { taskType: "bulk_cleanup_duplicate_zipmods", label: "智能清理重复模组" },
+  delete: { taskType: "bulk_delete_zipmods", label: "批量删除已选模组" }
+});
+
+const modBulkProgress = computed(() => {
+  if (libraryMode.value !== "mods" || !modBulkMode.value || !bulkActionBusy.value) return null;
+  const operation = MOD_BULK_TASK_TYPES[bulkActionBusy.value];
+  if (!operation) return null;
+  const entry = recentTasks.value.find((item) => item.task?.task_type === operation.taskType);
+  const task = entry?.task;
+  if (!task || !["queued", "running", "paused"].includes(task.status)) return null;
+  const value = Number(task.progress);
+  const percent = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+  return {
+    label: operation.label,
+    percent,
+    percentLabel: formatProgressPercent(percent)
+  };
+});
+
 const achievements = ref([]);
 const achievementPreferences = reactive({ enabled: true, notifications: true, hide_locked: false });
 const selectedAchievement = ref(null);
@@ -3117,7 +3144,7 @@ function taskSummary(task) {
     return `已导出 ${task.data?.exported_count ?? task.data?.selected_count ?? 0} 个 zipmod，包含 ${unity3dCount} 个 unity3d`;
   }
   if (task.task_type === "bulk_organize_zipmods") {
-    return `按作者整理 ${task.data?.exported_count ?? task.data?.selected_count ?? 0} 个 zipmod`;
+    return `已按作者移动 ${task.data?.exported_count ?? task.data?.selected_count ?? 0} 个 zipmod`;
   }
   if (task.task_type === "organize_all_zipmods_by_author") {
     return `已移动 ${task.data?.moved_count ?? 0} 个 zipmod，删除 ${task.data?.removed_empty_dir_count ?? 0} 个空目录`;
@@ -6630,10 +6657,17 @@ async function submitBulkOrganize() {
   bulkActionBusy.value = "organize";
   bulkOrganizePrompt.error = "";
   try {
-    await submitTask("bulk_organize_zipmods", {
+    const task = await submitTask("bulk_organize_zipmods", {
       zipmod_ids: zipmodIds,
       target_dir: targetDir
     });
+    if (task?.status === "completed") {
+      invalidateItemBrowserRows();
+      selectedMod.value = null;
+      selectedModDiagnostics.value = null;
+      selectedModIds.value = new Set();
+      await refreshModDatabaseList();
+    }
     bulkOrganizePrompt.open = false;
     paths.outputDir = targetDir;
     await saveAppSettings();
@@ -11478,6 +11512,7 @@ const appCtx = reactive({
   deleteWorkbenchProject,
   personalityOptions,
   recentTasks,
+  modBulkProgress,
   repairingThumbnailItemId,
   openingUnity3dItemId,
   exportingUnity3dItemId,
@@ -12880,8 +12915,8 @@ watch(backendStatus, (status, previousStatus) => {
 
         <div v-if="bulkOrganizePrompt.open" class="prompt-backdrop" @click.self="bulkOrganizePrompt.open = false">
           <div class="prompt-panel">
-            <strong>按作者整理已选模组</strong>
-            <p class="subtext">选择目录后，会按模组作者创建子目录并复制已选 zipmod。</p>
+            <strong>按作者移动已选模组</strong>
+            <p class="subtext">源路径为各模组当前所在位置。选择目录后，会按模组作者创建子目录并移动已选 zipmod，原文件将从当前位置移出。</p>
             <div class="prompt-field-row">
               <input
                 v-model="bulkOrganizePrompt.targetDir"
@@ -12895,8 +12930,8 @@ watch(backendStatus, (status, previousStatus) => {
             <div v-if="bulkOrganizePrompt.error" class="prompt-error">{{ bulkOrganizePrompt.error }}</div>
             <div class="prompt-actions">
               <button type="button" :disabled="bulkActionBusy === 'organize'" @click="bulkOrganizePrompt.open = false">取消</button>
-              <button type="button" :disabled="bulkActionBusy === 'organize'" @click="submitBulkOrganize">
-                {{ bulkActionBusy === "organize" ? "整理中..." : `整理 ${selectedModCount} 个模组` }}
+              <button type="button" class="danger-action" :disabled="bulkActionBusy === 'organize'" @click="submitBulkOrganize">
+                {{ bulkActionBusy === "organize" ? "移动中..." : `确认移动 ${selectedModCount} 个模组` }}
               </button>
             </div>
           </div>

@@ -499,7 +499,7 @@ Current task types:
   - Reads the selected StudioNEOV2 scene card, extracts complete embedded `AIS_Chara` objects, and writes one PNG per character into the selected directory. The scene preview is reused as the visible PNG cover and the original character payload is preserved. The result includes `exported_count`, `target_dir`, and an `exported` list with each character name, sex, and path. Malformed or truncated embedded objects are skipped; a scene with no valid embedded characters fails without writing files.
 - `bulk_organize_zipmods`
   - Payload: `{ "zipmod_ids": [1, 2], "target_dir": "..." }`
-  - Copies selected zipmods into author-named folders.
+  - Moves selected zipmods into author-named folders and marks the original database rows stale.
 - `organize_all_zipmods_by_author`
   - Payload: `{ "game_dir": "D:\\HS2" }`
   - Moves every `*.zipmod` below the current game `mods` directory into `mods/StandardEditionAuthor/<author>/`. Missing authors use `未知作者`, invalid Windows path characters are replaced, and filename collisions receive a numeric suffix instead of overwriting files. After moving files, empty directories below `mods` are deleted without deleting the `mods` root, then the task refreshes the mod database.

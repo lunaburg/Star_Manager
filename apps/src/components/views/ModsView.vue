@@ -559,6 +559,21 @@ function modStatusTone(status) {
           </template>
 
           <div v-if="ctx.libraryMode === 'mods' && ctx.modBulkMode" class="bulk-action-bar" aria-label="批量操作">
+            <span
+              v-if="ctx.modBulkProgress"
+              class="mod-bulk-progress"
+              role="status"
+              aria-live="polite"
+              :aria-label="`${ctx.modBulkProgress.label}进度 ${ctx.modBulkProgress.percentLabel}`"
+            >
+              <span class="mod-bulk-progress-meta">
+                <span>{{ ctx.modBulkProgress.label }}</span>
+                <strong>{{ ctx.modBulkProgress.percentLabel }}</strong>
+              </span>
+              <span class="mod-bulk-progress-rail" aria-hidden="true">
+                <span :style="{ width: `${ctx.modBulkProgress.percent}%` }"></span>
+              </span>
+            </span>
             <button
               class="bulk-icon-button bulk-author-action"
               type="button"
@@ -593,8 +608,8 @@ function modStatusTone(status) {
             <button
               class="bulk-icon-button bulk-organize-action"
               type="button"
-              title="按作者整理已选模组"
-              aria-label="按作者整理已选模组"
+              title="按作者移动已选模组"
+              aria-label="按作者移动已选模组"
               :aria-busy="ctx.bulkActionBusy === 'organize'"
               :disabled="ctx.selectedModCount === 0 || Boolean(ctx.bulkActionBusy)"
               @click="ctx.openBulkOrganizePrompt"

@@ -114,13 +114,14 @@ UNITY3D_COMPRESSION_UNKNOWN = "unknown"
 # column names.  Keep these aliases local to the Studio adapter so ordinary
 # character/custom CSV parsing retains its existing header contract.
 STUDIO_HEADER_ALIASES = {
-    "ID": ("ID", "管理番号", "グループ番号", "カテゴリー番号"),
-    "BigCategory": ("BigCategory", "大きい項目"),
-    "MidCategory": ("MidCategory", "中間項目"),
-    "Name": ("Name", "名称"),
-    "Manifest": ("Manifest", "マニフェスト"),
-    "Bundle": ("Bundle", "assetBundlePath", "バンドルパス"),
-    "Object": ("Object", "prefabPath", "ファイルパス"),
+    "ID": ("ID", "ID编号", "管理番号", "グループ番号", "カテゴリー番号"),
+    "BigCategory": ("BigCategory", "群组", "大きい項目"),
+    "MidCategory": ("MidCategory", "群组层级", "中間項目"),
+    "Name": ("Name", "显示名称", "名称"),
+    "Manifest": ("Manifest", "显示", "マニフェスト"),
+    "Bundle": ("Bundle", "路径", "assetBundlePath", "バンドルパス"),
+    "Object": ("Object", "ID名称", "prefabPath", "ファイルパス"),
+    "Child": ("Child", "子の接続先"),
 }
 
 
@@ -860,6 +861,42 @@ def studio_category_file_ids(csv_path: str) -> tuple[str, str]:
     )
 
 
+def _studio_item_data_row(row: list[str]) -> bool:
+    """Recognize the fixed-position core of a Studio ItemList row."""
+    if len(row) < 7:
+        return False
+    return all(row[index].strip() for index in (0, 1, 2, 3, 5, 6))
+
+
+def _studio_item_header_index(rows: list[list[str]]) -> int | None:
+    """Find an ItemList header even when its labels are unknown or damaged."""
+    required_columns = {"ID", "BigCategory", "MidCategory", "Name", "Bundle", "Object"}
+    for index, row in enumerate(rows):
+        if {
+            canonical_studio_item_header(cell)
+            for cell in row
+        }.issuperset(required_columns):
+            return index
+
+    non_empty_indices = [
+        index
+        for index, row in enumerate(rows)
+        if row and any(cell.strip() for cell in row)
+    ]
+    for position, index in enumerate(non_empty_indices[:-1]):
+        row = rows[index]
+        next_row = rows[non_empty_indices[position + 1]]
+        if len(row) >= 7 and _studio_item_data_row(next_row):
+            return index
+    return None
+
+
+def _studio_item_column(row: list[str], index: int) -> str:
+    if index >= len(row):
+        return ""
+    return row[index].strip()
+
+
 def read_studio_item_list(
     csv_path: str,
     data: bytes,
@@ -875,17 +912,7 @@ def read_studio_item_list(
             CsvItem(csv_path, "", STUDIO_ITEM_KIND, "", "", "", "", "", "", "parse_error", str(exc), item_domain="studio")
         ]
 
-    header_index = next(
-        (
-            index
-            for index, row in enumerate(rows)
-            if {
-                canonical_studio_item_header(cell)
-                for cell in row
-            }.issuperset({"ID", "BigCategory", "MidCategory", "Name", "Bundle", "Object"})
-        ),
-        None,
-    )
+    header_index = _studio_item_header_index(rows)
     if header_index is None:
         return [
             CsvItem(
@@ -904,36 +931,27 @@ def read_studio_item_list(
             )
         ]
 
-    header = [canonical_studio_item_header(cell) for cell in rows[header_index]]
-    required_columns = {"ID", "BigCategory", "MidCategory", "Name", "Bundle", "Object"}
-    if not required_columns.issubset(set(header)):
-        return [
-            CsvItem(csv_path, "", STUDIO_ITEM_KIND, "", "", "", "", "", "", "missing_header", "Studio ItemList header is incomplete", item_domain="studio")
-        ]
-
     items: list[CsvItem] = []
     for row in rows[header_index + 1 :]:
         if not row or all(not cell.strip() for cell in row):
             continue
-        padded = row + [""] * max(0, len(header) - len(row))
-        row_map = dict(zip(header, padded))
-        item_id = value(row_map, "ID")
+        item_id = _studio_item_column(row, 0)
         if not item_id:
             items.append(
-                CsvItem(csv_path, "", STUDIO_ITEM_KIND, value(row_map, "Name"), "", "", "", "", "", "short_row", "ID missing", item_domain="studio")
+                CsvItem(csv_path, "", STUDIO_ITEM_KIND, _studio_item_column(row, 3), "", "", "", "", "", "short_row", "ID missing", item_domain="studio")
             )
             continue
-        group_id = normalize_studio_id(value(row_map, "BigCategory"))
-        category_id = normalize_studio_id(value(row_map, "MidCategory"))
+        group_id = normalize_studio_id(_studio_item_column(row, 1))
+        category_id = normalize_studio_id(_studio_item_column(row, 2))
         items.append(
             CsvItem(
                 csv_path=csv_path,
                 item_id=item_id,
                 kind=STUDIO_ITEM_KIND,
-                name=value(row_map, "Name"),
-                main_manifest=value(row_map, "Manifest") or "abdata",
-                main_ab=value(row_map, "Bundle"),
-                main_data=value(row_map, "Object"),
+                name=_studio_item_column(row, 3),
+                main_manifest=_studio_item_column(row, 4) or "abdata",
+                main_ab=_studio_item_column(row, 5),
+                main_data=_studio_item_column(row, 6),
                 thumb_ab="",
                 thumb_tex="",
                 parse_status="ok",

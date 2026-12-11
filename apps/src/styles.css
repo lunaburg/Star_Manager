@@ -4116,6 +4116,14 @@ button.wallpaper-setting-help:hover,
   padding-left: 4px;
 }
 
+/* The glass batch band creates its own stacking context. Raise that context
+   while a tooltip is visible so it can clear the tag-search control above it. */
+.character-layout .browser-panel > .toolbar .character-bulk-toolbar:has(.card-bulk-toolbar-actions .icon-action[data-tooltip]:hover),
+.character-layout .browser-panel > .toolbar .character-bulk-toolbar:has(.card-bulk-toolbar-actions .icon-action[data-tooltip]:focus-visible) {
+  position: relative;
+  z-index: 50;
+}
+
 .card-bulk-toolbar-actions {
   display: inline-flex;
   align-items: center;
@@ -4129,27 +4137,70 @@ button.wallpaper-setting-help:hover,
   flex-basis: 38px;
 }
 
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:hover,
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:focus-visible {
+  z-index: 50;
+}
+
 .card-bulk-toolbar-actions .icon-action svg {
   width: 19px;
   height: 19px;
 }
 
-/* Keep action tooltips above the batch band and card grid. */
+/* Keep action tooltips above the batch band and center them on the hovered button. */
 .character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]::before {
   top: auto;
+  right: auto;
+  left: 50%;
   bottom: calc(100% + 8px);
   z-index: 30;
+  transform: translate(-50%, -2px);
 }
 
 .character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]::after {
   top: auto;
-  right: 14px;
+  right: auto;
+  left: 50%;
   bottom: calc(100% + 3px);
   z-index: 31;
   border-top: 0;
   border-right: 1px solid var(--line-strong);
   border-bottom: 1px solid var(--line-strong);
   border-left: 0;
+  transform: translate(-50%, -2px) rotate(45deg);
+}
+
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:hover::before,
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:focus-visible::before {
+  transform: translate(-50%, 0);
+}
+
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:hover::after,
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action[data-tooltip]:focus-visible::after {
+  transform: translate(-50%, 0) rotate(45deg);
+}
+
+/* Keep the last action inside the browser panel when the action group reaches its right edge. */
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]::before {
+  right: 0;
+  left: auto;
+  transform: translateY(-2px);
+}
+
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]::after {
+  right: 14px;
+  left: auto;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]:hover::before,
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]:focus-visible::before {
+  transform: translateY(0);
+}
+
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]:hover::after,
+.character-layout .browser-panel > .toolbar .card-bulk-toolbar-actions .icon-action:last-child[data-tooltip]:focus-visible::after {
+  transform: translateY(0) rotate(45deg);
 }
 
 .card-filter-toolbar-controls {
@@ -9389,9 +9440,60 @@ button.wallpaper-setting-help:hover,
   box-shadow: 0 2px 9px rgba(59, 77, 91, .03);
 }
 
+.mod-bulk-progress {
+  display: grid;
+  flex: 1 1 220px;
+  min-width: 120px;
+  gap: 5px;
+  align-content: center;
+  padding: 0 8px;
+  color: rgba(43, 58, 67, .82);
+}
+
+.mod-bulk-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.mod-bulk-progress-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mod-bulk-progress-meta strong {
+  flex: 0 0 auto;
+  color: #245c75;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.mod-bulk-progress-rail {
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .46);
+  box-shadow: inset 0 0 0 1px rgba(91, 132, 145, .2);
+}
+
+.mod-bulk-progress-rail span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #5b9eb8, #d77ca8);
+  transition: width .2s ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mod-page .bulk-select-status button,
-  .mod-page .bulk-icon-button {
+  .mod-page .bulk-icon-button,
+  .mod-bulk-progress-rail span {
     transition: none;
   }
 }

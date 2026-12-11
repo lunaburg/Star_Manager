@@ -34,6 +34,8 @@ test("renderer cannot send file paths or unbounded render dimensions", () => {
   assert.equal(command.width, 1280); assert.equal(command.height, 64);
   assert.equal(command.path, undefined);
   assert.equal(validateCommand({ action: "background", waitForReady: true }).waitForReady, true);
+  assert.equal(validateCommand({ action: "background", background: "#A1B2C3" }).background, "#a1b2c3");
+  assert.equal(validateCommand({ action: "background", background: "#zzzzzz" }).background, "black");
   assert.equal(validateCommand({ action: "orbit", waitForReady: true }).waitForReady, undefined);
   assert.equal(validateCommand({ action: "frame", requestPath: "C:/anything" }).requestPath, undefined);
 });

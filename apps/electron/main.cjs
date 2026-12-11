@@ -413,7 +413,7 @@ function normalizeSettings(settings = {}) {
     portablePackageTypes,
     characterCardLoadOptions,
     startupView: allowedStartupViews.has(startupView) ? startupView : "start",
-    language: settings.language === "zh-CN" ? "zh-CN" : "en-US",
+    language: settings.language === "en-US" ? "en-US" : "zh-CN",
     favoriteCardTheme: allowedFavoriteCardThemes.has(favoriteCardTheme) ? favoriteCardTheme : "gold",
     checkDatabaseChangesOnStartup: settings.checkDatabaseChangesOnStartup !== false,
     databaseWorkerCount,
@@ -548,10 +548,10 @@ const unityPreview = createUnityPreview({
     ? path.join(process.resourcesPath, "unity-preview/StarManager.Unity6Preview.exe")
     : path.join(__dirname, "../build/unity6-preview-builtin/StarManager.Unity6Preview.exe"),
   getRuntime: runtimeDir,
-  prepare: (itemId) => fetchBackend(`/mods/items/${itemId}/unity-preview`, { method: "POST", body: {} })
+  prepare: (itemId, poseId) => fetchBackend(`/mods/items/${itemId}/unity-preview`, { method: "POST", body: poseId ? { poseId } : {} })
 });
 handleDesktopRequest("unity-preview:prewarm", (event) => unityPreview.prewarm(event.sender.id));
-handleDesktopRequest("unity-preview:open", (event, clientId, itemId) => unityPreview.open(event.sender.id, clientId, itemId));
+handleDesktopRequest("unity-preview:open", (event, clientId, itemId, poseId) => unityPreview.open(event.sender.id, clientId, itemId, poseId));
 handleDesktopRequest("unity-preview:command", (event, sessionId, command) => unityPreview.command(event.sender.id, sessionId, command));
 ipcMain.handle("unity-preview:close", (event, clientId) => unityPreview.close(event.sender.id, clientId));
 app.on("web-contents-created", (_event, contents) => {

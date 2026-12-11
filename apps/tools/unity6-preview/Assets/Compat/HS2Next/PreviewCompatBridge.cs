@@ -95,7 +95,21 @@ internal static class PreviewCompatBridge
     {
         var worn = clothes.SelectMany(part => new[] { part.objTopDef, part.objBotDef })
             .Where(part => part && part.transform.IsChildOf(model.transform)).Distinct().ToArray();
+        if (worn.Length == 0) return;
         foreach (var part in worn) part.SetActive(true);
+
+        // HS2 prefabs store their clothing renderers disabled; the game enables the
+        // rendNormal slots when the item is worn. The preview must do the same, or
+        // prefabs such as LSZC yy tops measure as having no active renderers.
+        foreach (var component in clothes)
+        {
+            var topWorn = component.objTopDef && component.objTopDef.transform.IsChildOf(model.transform);
+            var botWorn = component.objBotDef && component.objBotDef.transform.IsChildOf(model.transform);
+            if (!topWorn && !botWorn) continue;
+            EnableRenderers(component.rendNormal01, model);
+            EnableRenderers(component.rendNormal02, model);
+            EnableRenderers(component.rendNormal03, model);
+        }
 
         foreach (var part in clothes.SelectMany(component => new[] { component.objTopHalf, component.objBotHalf }))
         {
@@ -103,5 +117,13 @@ internal static class PreviewCompatBridge
             // Some prefabs share objects between states. Keep any worn branch that depends on this object.
             if (!worn.Any(active => active.transform.IsChildOf(part.transform))) part.SetActive(false);
         }
+    }
+
+    private static void EnableRenderers(IEnumerable<Renderer> renderers, GameObject model)
+    {
+        if (renderers == null) return;
+        foreach (var renderer in renderers)
+            if (renderer && renderer.transform.IsChildOf(model.transform) && renderer.gameObject.activeInHierarchy)
+                renderer.enabled = true;
     }
 }

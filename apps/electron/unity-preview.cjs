@@ -71,11 +71,34 @@ class PipeClient {
 }
 
 function validateCommand(input = {}) {
-  const actions = ["frame", "capture", "status", "orbit", "pan", "zoom", "reset", "inside", "background", "mannequin"];
+  const actions = ["frame", "capture", "status", "orbit", "pan", "zoom", "reset", "inside", "background", "mannequin", "lighting", "pose"];
   if (!actions.includes(input.action)) throw new Error("无效预览操作");
-  const result = { action: input.action, background: input.background === "white" ? "white" : "black" };
+  const backgroundValue = typeof input.background === "string" ? input.background.trim() : "";
+  const customBackground = /^#[0-9a-f]{6}$/i.test(backgroundValue) ? backgroundValue.toLowerCase() : "";
+  const result = { action: input.action, background: customBackground || (["white", "black", "tone"].includes(backgroundValue) ? backgroundValue : "black") };
   if (input.action === "mannequin") result.enabled = input.enabled === true;
-  if (input.waitForReady === true && (input.action === "frame" || input.action === "background")) result.waitForReady = true;
+  if (input.action === "pose") {
+    result.poseTpose = input.poseTpose === true;
+    result.poseDefault = input.poseDefault === true;
+    for (const [key, limit] of [["poseBundlePath", 4096], ["poseAssetName", 256], ["poseClip", 256]]) {
+      result[key] = typeof input[key] === "string" ? input[key].slice(0, limit) : "";
+    }
+    if (!result.poseTpose && !result.poseDefault && (!result.poseBundlePath || !result.poseAssetName))
+      throw new Error("姿势参数不完整");
+  }
+  if (input.action === "lighting") {
+    const presets = ["default", "studio", "soft", "hard", "warm", "cool", "flat", "custom"];
+    result.preset = presets.includes(input.preset) ? input.preset : "default";
+    if (result.preset === "custom" && input.tune && typeof input.tune === "object") {
+      const tune = {};
+      for (const [key, min, max] of [["bright", 0.7, 1.2], ["exposure", -1, 1], ["contrast", -1, 1], ["ambient", 0, 1], ["warm", -1, 1], ["soft", -1, 1], ["sat", -1, 3]]) {
+        const value = Number(input.tune[key]);
+        if (Number.isFinite(value)) tune[key] = Math.min(max, Math.max(min, value));
+      }
+      result.tune = tune;
+    }
+  }
+  if (input.waitForReady === true && (input.action === "frame" || input.action === "background" || input.action === "lighting")) result.waitForReady = true;
   for (const [key, limit, fallback] of [["width", 1280, 640], ["height", 1280, 480], ["dx", 2000, 0], ["dy", 2000, 0], ["zoom", 5, 0]]) {
     const value = Number(input[key] ?? fallback);
     if (!Number.isFinite(value)) throw new Error("无效预览参数");
@@ -114,7 +137,7 @@ function createUnityPreview({ getPlayer, getRuntime, prepare, idleMs = 30000 }) 
   }
 
   async function prepareRequest(session) {
-    const prepared = await prepare(session.itemId);
+    const prepared = await prepare(session.itemId, session.poseId);
     if (!prepared?.ok) throw new Error(prepared?.error || "准备 Unity 资源失败");
     const request = path.resolve(prepared.requestPath);
     const directory = path.dirname(request);
@@ -240,15 +263,17 @@ function createUnityPreview({ getPlayer, getRuntime, prepare, idleMs = 30000 }) 
       catch { await stopWorker(state, worker); }
       if (state.cleanup === cleanup && state.worker === worker) scheduleIdle(state);
     },
-    async open(owner, clientId, itemId) {
+    async open(owner, clientId, itemId, poseId) {
       if (isShuttingDown()) throw new Error("应用正在关闭");
       if (!/^[a-f0-9-]{36}$/.test(String(clientId)) || !/^(builtin:)?\d+$/.test(String(itemId))) throw new Error("无效预览物品");
+      const pose = poseId === undefined || poseId === null ? "" : String(poseId).trim();
+      if (pose && pose !== "tpose" && !/^(builtin:)?\d+$/.test(pose)) throw new Error("无效姿势");
       const key = `${owner}:${clientId}`;
       if (closed.has(key)) throw new Error("预览已关闭");
       const state = getOwner(owner);
       const previous = retire(state);
       clearTimeout(state.idleTimer);
-      const session = { key, id: crypto.randomUUID(), itemId, directories: new Set(), canceled: false };
+      const session = { key, id: crypto.randomUUID(), itemId, poseId: pose, directories: new Set(), canceled: false };
       state.session = session;
       try {
         const player = getPlayer();

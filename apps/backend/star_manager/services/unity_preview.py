@@ -32,18 +32,22 @@ from star_manager.services.mod_database_assets import (
 )
 from star_manager.services.mod_database_core import DEFAULT_DB_PATH
 from star_manager.services.mod_database_queries import (
-    is_unity3d_path, normalize_abdata_path, resolve_game_dir_from_zipmod,
+    is_unity3d_path, list_mod_items, normalize_abdata_path, resolve_game_dir_from_zipmod,
 )
 from star_manager.services.model_preview import _load_item_for_preview
+from star_manager.services.pose_signatures import DEFAULT_POSE_FINGERPRINT, POSE_SIGNATURES
 
 MAX_RESOURCE_BYTES = 512 * 1024 * 1024
 COPY_CHUNK_BYTES = 1024 * 1024
-MAX_TEXTURE_REPAIR_BUNDLE_BYTES = 128 * 1024 * 1024
+MAX_TEXTURE_REPAIR_BUNDLE_BYTES = 512 * 1024 * 1024
 MAX_TEXTURE_PREFLIGHT_DECODED_BYTES = 512 * 1024 * 1024
 MAX_BC7_RGBA_BYTES = 64 * 1024 * 1024
 MIN_PREVIEW_HANDOFF_BYTES = 16 * 1024 * 1024
 MAX_PREVIEW_HANDOFF_BYTES = 128 * 1024 * 1024
 UNITYFS_HEADER = struct.Struct(">QIII")
+
+# Populated from rendered pose fingerprints. The fingerprint is the exact PNG hash of the
+# same clothing preview at that pose, so entries that differ only by face curves collapse.
 UNITYFS_BLOCK = struct.Struct(">IIH")
 UNITYFS_NODE = struct.Struct(">qqI")
 LZMA_PROPERTIES = struct.Struct("<BI")
@@ -798,10 +802,13 @@ def _clothes_patterns(game: Path) -> list[dict]:
     return catalog
 
 
-def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PATH) -> dict:
+def prepare_unity_item_preview(item_id: int | str, pose_id: int | str = "", db_path: Path = DEFAULT_DB_PATH) -> dict:
     session = None
     archive = None
+    pose_archive = None
     try:
+        pose_id = str(pose_id or "").strip()
+        pose_item = None
         with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as conn:
             conn.row_factory = sqlite3.Row
             row = _load_item_for_preview(item_id, conn)
@@ -814,11 +821,27 @@ def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PA
             game = Path(item["game_dir"]) if builtin else resolve_game_dir_from_zipmod(
                 item["file_path"], item["relative_path"], conn=conn
             )
+            if pose_id:
+                if not clothes:
+                    raise ValueError("只有服装预览支持切换姿势")
+                if pose_id.casefold() != "tpose":
+                    pose_row = _load_item_for_preview(pose_id, conn)
+                    if pose_row is None:
+                        raise ValueError("姿势物品不存在")
+                    pose_item = dict(pose_row)
+                    if str(pose_item.get("kind") or pose_item.get("category_no") or "") != "501":
+                        raise ValueError("所选物品不是女性姿势")
+                    pose_builtin = pose_item["source_type"] == "builtin"
+                    pose_game = Path(pose_item["game_dir"]) if pose_builtin else resolve_game_dir_from_zipmod(
+                        pose_item["file_path"], pose_item["relative_path"], conn=conn
+                    )
         asset = str(item.get("main_data") or "").strip()
         if not asset or asset == "0":
             raise ValueError("该物品没有可预览的 MainData")
         if not builtin:
             archive = zipfile.ZipFile(item["file_path"])
+        if pose_item and not pose_builtin:
+            pose_archive = zipfile.ZipFile(pose_item["file_path"])
         runtime = runtime_root()
         session = runtime / "model_previews" / "unity" / uuid.uuid4().hex
         session.mkdir(parents=True)
@@ -902,6 +925,48 @@ def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PA
             context = {}
         check_textures = clothes or hair
         main = extract(main_ref, check_textures=check_textures)
+        pose_request = {}
+        if pose_id.casefold() == "tpose":
+            pose_request = {"poseTpose": True, "poseClip": "tpose"}
+        if pose_item:
+            pose_ref = normalize_abdata_path(
+                str(pose_item.get("main_manifest") or ""), str(pose_item.get("main_ab") or "")
+            )
+            if not pose_ref.lower().endswith(".unity3d"):
+                raise ValueError("该姿势没有可预览的 Unity3D 资源")
+            if pose_builtin:
+                pose_bundle = str(_game_resource_path(pose_game, pose_ref))
+            else:
+                pose_target = session / ("pose-000-" + PurePosixPath(pose_ref).name)
+                with _open_resource(pose_ref, pose_archive, pose_game) as source, pose_target.open("wb") as output:
+                    remaining = MAX_RESOURCE_BYTES
+                    while chunk := source.read(min(COPY_CHUNK_BYTES, remaining + 1)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError("单个姿势资源超过 512 MiB")
+                        output.write(chunk)
+                pose_bundle = str(pose_target)
+            pose_context = {}
+            pose_csv = str(pose_item.get("csv_path") or "")
+            if pose_archive and pose_csv.lower().endswith(".csv"):
+                with _open_resource(pose_csv, pose_archive, pose_game) as source:
+                    pose_csv_data = source.read(MAX_RESOURCE_BYTES + 1)
+                if len(pose_csv_data) > MAX_RESOURCE_BYTES:
+                    raise ValueError("单个姿势登记资源超过 512 MiB")
+                pose_context = _csv_context(pose_csv_data, str(pose_item["item_id"]))
+            if pose_builtin:
+                try:
+                    pose_context = _builtin_item_context(pose_game, pose_item, "501")
+                except Exception as error:
+                    _logger.info("Builtin pose list unavailable: %s", error)
+            pose_asset = str(pose_item.get("main_data") or "").strip()
+            if not pose_asset or pose_asset == "0":
+                raise ValueError("该姿势没有可用的控制器")
+            pose_request = {
+                "poseBundlePath": pose_bundle,
+                "poseAssetName": pose_asset,
+                "poseClip": pose_context.get("Clip", ""),
+            }
         dependencies = []
         tex_ab = str(context.get("TexAB") or item.get("tex_ab") or "").strip()
         if tex_ab not in {"", "0"}:
@@ -917,6 +982,8 @@ def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PA
             "schemaVersion": 1, "bundlePath": main, "assetName": asset,
             "reportPath": str(session / "report.json"),
         }
+        if pose_request:
+            request.update(pose_request)
         if clothes and not dependencies and main in reusable_bundle_keys:
             request["mainBundleReuseKey"] = reusable_bundle_keys[main]
         if pose:
@@ -988,3 +1055,127 @@ def prepare_unity_item_preview(item_id: int | str, db_path: Path = DEFAULT_DB_PA
     finally:
         if archive:
             archive.close()
+        if pose_archive:
+            pose_archive.close()
+
+
+@lru_cache(maxsize=512)
+def _pose_csv_row(zip_path: Path, csv_path: str, item_id: str) -> dict:
+    with zipfile.ZipFile(zip_path) as archive:
+        with _open_resource(csv_path, archive, zip_path.parent) as source:
+            data = source.read(MAX_RESOURCE_BYTES + 1)
+    if len(data) > MAX_RESOURCE_BYTES:
+        raise ValueError("姿势登记资源超过 512 MiB")
+    return _csv_context(data, item_id)
+
+
+def _pose_bundle_cache(zip_path: Path, member: str) -> Path:
+    digest = hashlib.sha256(
+        f"{zip_path.resolve()}|{zip_path.stat().st_size}|{zip_path.stat().st_mtime_ns}|{member}".encode()
+    ).hexdigest()
+    cache = runtime_root() / "pose_cache" / f"{digest}.unity3d"
+    if cache.is_file():
+        return cache
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    target = cache.with_suffix(".tmp")
+    with zipfile.ZipFile(zip_path) as archive, archive.open(member) as source, target.open("wb") as output:
+        shutil.copyfileobj(source, output, COPY_CHUNK_BYTES)
+    target.replace(cache)
+    return cache
+
+
+def list_unity_poses(db_path: Path = DEFAULT_DB_PATH) -> dict:
+    """Return one row per distinct body pose, ordered for the compact picker."""
+    try:
+        game_dir = ""
+        with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+            metadata = conn.execute(
+                "SELECT value FROM database_metadata WHERE key = 'mod_index_game_dir'"
+            ).fetchone()
+            if metadata and metadata[0]:
+                game_dir = str(Path(metadata[0]))
+        result = list_mod_items(
+            db_path=db_path, kind="501", source="all", limit=1000,
+            include_total=False, game_dir=Path(game_dir) if game_dir else None
+        )
+        rows = result.get("rows") or []
+        with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+            zipmod_paths = {}
+            builtin = []
+            mods = []
+            for row in rows:
+                source = str(row.get("source_type") or "mod")
+                item_id = str(row.get("item_id") or "")
+                pose_id = f"builtin:{row['id']}" if source == "builtin" else str(row.get("id"))
+                if source == "builtin" and str(row.get("id")) == "460":
+                    continue
+                if source == "builtin":
+                    game = Path(str(row.get("game_dir") or game_dir))
+                    context = _builtin_item_context(game, row, "501")
+                    reference = normalize_abdata_path(
+                        str(row.get("main_manifest") or ""), str(row.get("main_ab") or "")
+                    )
+                    spec = {
+                        "poseId": pose_id,
+                        "label": str(row.get("name") or "").strip() or "姿势",
+                        "source": "builtin",
+                        "sourceLabel": "本体",
+                        "poseBundlePath": str(_game_resource_path(game, reference)),
+                        "poseAssetName": str(row.get("main_data") or "").strip(),
+                        "poseClip": str(context.get("Clip") or "").strip(),
+                    }
+                    builtin.append(spec)
+                else:
+                    zipmod_id = row.get("zipmod_id")
+                    if zipmod_id not in zipmod_paths:
+                        found = conn.execute(
+                            "SELECT file_path FROM zipmods WHERE id = ?", (zipmod_id,)
+                        ).fetchone()
+                        zipmod_paths[zipmod_id] = Path(found[0]) if found and found[0] else None
+                    zip_path = zipmod_paths[zipmod_id]
+                    if zip_path is None or not zip_path.is_file():
+                        continue
+                    context = _pose_csv_row(zip_path, str(row.get("csv_path") or ""), item_id)
+                    reference = normalize_abdata_path(
+                        str(row.get("main_manifest") or ""), str(row.get("main_ab") or "")
+                    )
+                    spec = {
+                        "poseId": pose_id,
+                        "label": str(row.get("name") or "").strip() or "姿势",
+                        "source": "mod",
+                        "sourceLabel": "模组",
+                        "poseBundlePath": str(_pose_bundle_cache(zip_path, reference)),
+                        "poseAssetName": str(row.get("main_data") or "").strip(),
+                        "poseClip": str(context.get("Clip") or "").strip(),
+                    }
+                    mods.append(spec)
+        builtin.sort(key=lambda item: int(item["poseId"].split(":", 1)[1]))
+        mods.sort(key=lambda item: (item["label"], item["poseId"]))
+        output = []
+        seen = set()
+        for spec in builtin + mods:
+            fingerprint = POSE_SIGNATURES.get(spec["poseId"])
+            if not fingerprint:
+                # Without a rendered fingerprint, collapse clips that share the same
+                # controller/state and keep same-name/different-action entries apart.
+                fingerprint = f"{spec['source']}|{spec['poseAssetName']}|{spec['poseClip']}"
+            if fingerprint == DEFAULT_POSE_FINGERPRINT:
+                # Expression-only entries render the untouched default body.
+                continue
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            output.append(spec)
+        output.insert(0, {
+            "poseId": "tpose",
+            "label": "双臂平伸",
+            "source": "builtin",
+            "sourceLabel": "本体",
+            "poseBundlePath": "",
+            "poseAssetName": "",
+            "poseClip": "tpose",
+            "poseTpose": True,
+        })
+        return {"ok": True, "rows": output}
+    except Exception as error:
+        return {"ok": False, "error": str(error), "rows": []}

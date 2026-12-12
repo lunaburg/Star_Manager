@@ -21,13 +21,14 @@ const catalog = JSON.parse(fs.readFileSync(path.join(root, 'electron/locales/en.
 
 test('language normalization and reactive switching preserve original Chinese', () => {
   assert.equal(normalizeLanguage('zh-CN'), 'zh-CN');
-  for (const input of [null, undefined, '', 'vi', 'en-US']) assert.equal(normalizeLanguage(input), 'en-US');
+  assert.equal(normalizeLanguage('en-US'), 'en-US');
+  for (const input of [null, undefined, '', 'vi']) assert.equal(normalizeLanguage(input), 'zh-CN');
   const seen = [];
   const effect = Vue.effect(() => seen.push(t('设置')));
   setLocale('zh-CN');
   setLocale('en-US');
   Vue.stop(effect);
-  assert.deepEqual(seen, ['Settings', '设置', 'Settings']);
+  assert.deepEqual(seen, ['设置', 'Settings']);
   assert.equal(locale.value, 'en-US');
 });
 
@@ -81,14 +82,14 @@ test('actual Electron settings functions persist language across reloads and pre
   try {
     fs.writeFileSync(file, JSON.stringify({ gameDir: 'E:\\游戏\\HS2', inputDir: 'E:\\人物卡' }), 'utf8');
     const first = createHarness();
-    assert.equal(first.load().settings.language, 'en-US');
+    assert.equal(first.load().settings.language, 'zh-CN');
     assert.equal(first.save({ language: 'zh-CN' }).ok, true);
     const restarted = createHarness();
     assert.equal(restarted.load().settings.language, 'zh-CN');
     assert.equal(restarted.load().settings.gameDir, 'E:\\游戏\\HS2');
     assert.equal(restarted.load().settings.inputDir, 'E:\\人物卡');
-    assert.equal(restarted.save({ language: 'invalid' }).settings.language, 'en-US');
-    assert.equal(createHarness().load().settings.language, 'en-US');
+    assert.equal(restarted.save({ language: 'invalid' }).settings.language, 'zh-CN');
+    assert.equal(createHarness().load().settings.language, 'zh-CN');
   } finally {
     assert.equal(path.dirname(directory), path.resolve(os.tmpdir()));
     assert.ok(path.basename(directory).startsWith('star-manager-language-'));

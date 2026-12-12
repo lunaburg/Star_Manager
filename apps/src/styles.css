@@ -12458,6 +12458,7 @@ body.model-preview-expanded { overflow: hidden; }
 .model-preview-expand-button,
 .model-preview-background-button,
 .model-preview-mannequin-button,
+.model-preview-lighting-button,
 .model-preview-thumbnail-button {
   position: absolute;
   top: calc(11px + var(--preview-button-row, 0) * (var(--preview-button-size) + 6px));
@@ -12484,6 +12485,43 @@ body.model-preview-expanded { overflow: hidden; }
 .model-preview-thumbnail-button { --preview-button-row: 1; }
 .model-preview-background-button ~ .model-preview-thumbnail-button { --preview-button-row: 2; }
 .model-preview-mannequin-button ~ .model-preview-thumbnail-button { --preview-button-row: 3; }
+
+/* 打光按钮：文字按钮，始终排在竖排按钮最下方（top 由组件按最大底边计算） */
+.model-preview-lighting-button {
+  position: absolute;
+  right: 11px;
+  z-index: 6;
+  display: grid;
+  width: var(--preview-button-size);
+  min-width: var(--preview-button-size);
+  height: var(--preview-button-size);
+  min-height: var(--preview-button-size);
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 60%);
+  border-radius: 8px;
+  color: #172f3e;
+  background: rgb(247 251 255 / 52%);
+  box-shadow: 0 2px 7px rgb(22 38 48 / 18%);
+  backdrop-filter: blur(10px);
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: calc(var(--preview-button-size) * .35);
+  font-weight: 600;
+  line-height: 1;
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform .16s ease, background .16s ease, box-shadow .16s ease;
+}
+
+.model-preview-lighting-button:hover {
+  transform: translateY(-1px);
+  background: rgb(247 251 255 / 72%);
+  box-shadow: 0 3px 9px rgb(22 38 48 / 22%);
+}
+
+.model-preview-lighting-button:active { transform: translateY(0); background: rgb(233 243 250 / 80%); }
+.model-preview-lighting-button:focus { outline: none; }
+.model-preview-lighting-button:focus-visible { outline: 2px solid #29536b; outline-offset: 2px; }
 
 :is(.model-preview-expand-button, .model-preview-background-button, .model-preview-mannequin-button, .model-preview-thumbnail-button):enabled:hover {
   transform: translateY(-1px);
@@ -12512,6 +12550,139 @@ body.model-preview-expanded { overflow: hidden; }
   opacity: .5;
   cursor: default;
 }
+
+/* 打光调节面板（挂在 body 上，fixed 定位，尺寸与样式同参考实现） */
+.sm-panel {
+  position: fixed;
+  z-index: 2147483000;
+  width: 282px;
+  padding: 12px 13px 11px;
+  border: 1px solid rgb(255 255 255 / 72%);
+  border-radius: 12px;
+  color: #1e374b;
+  background: rgb(255 255 255 / 91%);
+  box-shadow: 0 18px 44px rgb(16 34 47 / 17%), 0 2px 6px rgb(16 34 47 / 8%);
+  backdrop-filter: blur(18px);
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+.sm-panel-head { display: flex; margin: 0 0 9px; align-items: center; justify-content: space-between; cursor: grab; touch-action: none; user-select: none; }
+.sm-panel-head:active { cursor: grabbing; }
+
+.sm-panel-title { color: #1e374b; font-size: 12.5px; font-weight: 700; letter-spacing: .4px; }
+
+.sm-panel-x {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #7d93a5;
+  background: #eef4f9;
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.sm-panel-x:hover { color: #31485c; background: #e2edf6; }
+
+.sm-row { display: grid; margin: 6px 0; align-items: center; gap: 3px; grid-template-columns: 34px 1fr 16px 40px 11px 16px 16px; }
+
+.sm-k { color: #3c5568; font-size: 11px; }
+
+.sm-step {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid #d5e3ee;
+  border-radius: 5px;
+  color: #41607a;
+  background: #fff;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 14px;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sm-step:hover { background: #f2f8fd; }
+.sm-step:active { background: #e6f0f8; }
+
+.sm-reset {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: #8a9fb1;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 14px;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sm-reset:hover { color: #31536f; border-color: #d5e3ee; background: #f2f8fd; }
+.sm-reset:active { background: #e6f0f8; }
+
+.sm-num {
+  width: 40px;
+  height: 17px;
+  padding: 0 2px;
+  border: 1px solid #d5e3ee;
+  border-radius: 5px;
+  color: #3c5568;
+  background: #fff;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  line-height: 15px;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.sm-num:hover { border-color: #b9cfdf; }
+.sm-num:focus { border-color: #7fa9c6; outline: none; }
+
+.sm-unit { color: #7d93a5; font-size: 10px; line-height: 1; }
+
+.sm-range {
+  width: 100%;
+  min-width: 0;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  appearance: none;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.sm-range::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: #dce9f5; }
+.sm-range::-webkit-slider-thumb { width: 10px; height: 10px; margin-top: -3.5px; border: 1px solid #a3bccf; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(18 34 47 / 18%); appearance: none; }
+.sm-range:focus { outline: none; }
+
+.sm-foot { display: flex; margin-top: 10px; gap: 8px; }
+
+.sm-btn {
+  flex: 1;
+  height: 28px;
+  border: 1px solid #d5e3ee;
+  border-radius: 7px;
+  color: #3b566b;
+  background: #fff;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sm-btn:hover { background: #f4f9fd; }
+.sm-btn.sm-primary { border-color: #2d4c66; color: #fff; background: #2d4c66; }
+.sm-btn.sm-primary:hover { background: #375c79; }
 
 .model-preview-thumbnail-error {
   position: absolute;

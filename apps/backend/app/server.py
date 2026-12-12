@@ -120,7 +120,7 @@ from star_manager.services.model_preview import (
     prepare_workbench_model_preview,
     prepare_workbench_thumbnail_preview,
 )
-from star_manager.services.unity_preview import prepare_unity_item_preview
+from star_manager.services.unity_preview import list_unity_poses, prepare_unity_item_preview
 from star_manager.services.plugin_library import list_bepinex_plugin_files, scan_bepinex_plugins, set_bepinex_plugin_enabled
 from star_manager.services.game_special_settings import get_game_special_settings, set_game_special_setting
 from star_manager.services.sims4_workbench import export_sims4_package_lod0_fbx
@@ -532,6 +532,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     kind=kind,
                 ),
             })
+            return
+
+        if route == "/mods/poses":
+            self.send_json(list_unity_poses())
             return
 
         if route == "/mods/items":
@@ -1221,7 +1225,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             if item_id is None:
                 self.send_json({"ok": False, "error": "无效物品 ID"}, status=400)
                 return
-            result = prepare_unity_item_preview(item_id)
+            result = prepare_unity_item_preview(item_id, pose_id=(body.get("poseId") or ""))
             self.send_json(result, status=200 if result.get("ok") else 400)
             return
 

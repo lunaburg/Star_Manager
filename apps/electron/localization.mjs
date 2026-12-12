@@ -11,7 +11,7 @@ const patterns = Object.entries(english)
 const cache = new Map();
 
 export function normalizeLanguage(value) {
-  return value === 'zh-CN' ? 'zh-CN' : 'en-US';
+  return value === 'en-US' ? 'en-US' : 'zh-CN';
 }
 
 // Exact entries and anchored parameterized messages only: never replace words

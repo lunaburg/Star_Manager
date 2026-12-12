@@ -263,7 +263,7 @@ const managerSettings = reactive({
   uiFontFamily: startupWallpaper.uiFontFamily || DEFAULT_UI_FONT,
   uiFontFile: startupWallpaper.uiFontFile || "",
   uiFontLabel: startupWallpaper.uiFontLabel || "",
-  language: "en-US",
+  language: "zh-CN",
   startupView: "start",
   favoriteCardTheme: "gold",
   checkDatabaseChangesOnStartup: true,
@@ -8185,7 +8185,7 @@ async function loadAppSettingsInternal({ loadBackendData = true } = {}) {
       interfaceFontNotice.type = "error";
       interfaceFontNotice.message = `字体无法加载，已使用默认字体。请重新导入或选择系统字体：${error.message}`;
     }
-    managerSettings.language = result.settings?.language === "zh-CN" ? "zh-CN" : "en-US";
+    managerSettings.language = result.settings?.language === "en-US" ? "en-US" : "zh-CN";
     setLocale(managerSettings.language);
     managerSettings.favoriteCardTheme = ["gold", "neon", "sakura", "obsidian"].includes(result.settings?.favoriteCardTheme)
       ? result.settings.favoriteCardTheme

@@ -23,7 +23,7 @@ const startupWallpaper = loadStartupWallpaper();
 contextBridge.exposeInMainWorld("desktopApi", {
   startupWallpaper,
   prewarmUnityPreview: () => ipcRenderer.invoke("unity-preview:prewarm"),
-  openUnityPreview: (clientId, itemId) => ipcRenderer.invoke("unity-preview:open", clientId, itemId),
+  openUnityPreview: (clientId, itemId, poseId) => ipcRenderer.invoke("unity-preview:open", clientId, itemId, poseId),
   unityPreviewCommand: (sessionId, command) => ipcRenderer.invoke("unity-preview:command", sessionId, command),
   closeUnityPreview: (clientId) => ipcRenderer.invoke("unity-preview:close", clientId),
   notifyRendererReady: () => ipcRenderer.send("renderer:ready"),

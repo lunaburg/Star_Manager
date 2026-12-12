@@ -1,7 +1,7 @@
 import { ref } from 'vue';
 import { normalizeLanguage, translate } from '../../electron/localization.mjs';
 
-export const locale = ref('en-US');
+export const locale = ref('zh-CN');
 export const supportedLocales = ['en-US', 'zh-CN'];
 
 export function setLocale(value) {
